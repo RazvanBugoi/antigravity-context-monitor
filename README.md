@@ -2,6 +2,12 @@
 
 A lightweight, read-only Antigravity sidecar plugin that tracks **context window utilization** and **prompt-cache hit rates** in real time for whichever conversation you are currently viewing.
 
+<p align="center">
+  <img src="assets/screenshot-dark.png" alt="Context Monitor side pane — Dark Theme" width="340" />
+  &nbsp;&nbsp;
+  <img src="assets/screenshot-light.png" alt="Context Monitor side pane — Light Theme" width="340" />
+</p>
+
 ## Features
 
 - **Active context meter:** live token count, context window fill percentage, step-to-step token delta, and automatic compaction detection.
