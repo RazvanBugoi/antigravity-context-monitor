@@ -1,0 +1,13 @@
+{
+  "name": "context-monitor",
+  "displayName": "Context Monitor",
+  "description": "Real-time context window and prompt-cache hit monitor in the side pane, automatically tracking whichever conversation you are viewing.",
+  "version": "1.0.0",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Razvan Bugoi",
+    "url": "https://github.com/RazvanBugoi"
+  },
+  "homepage": "https://github.com/RazvanBugoi/antigravity-context-monitor",
+  "repository": "https://github.com/RazvanBugoi/antigravity-context-monitor"
+}

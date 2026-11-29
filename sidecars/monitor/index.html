@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Context Monitor</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css?v=2">
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="title-row">
+          <h1 id="conv-title" class="conv-title">Current Conversation</h1>
+          <span id="live-pill" class="live-pill" title="Updates automatically">
+            <span class="dot"></span>
+            <span id="live-text">Live</span>
+          </span>
+        </div>
+        <div class="meta-row">
+          <span id="model-badge" class="badge">—</span>
+          <span id="conv-id" class="mono muted"></span>
+        </div>
+      </div>
+    </header>
+
+    <section id="empty-state" class="empty-card hidden">
+      <div class="empty-icon">◎</div>
+      <h2 id="empty-heading">Waiting for first turn</h2>
+      <p id="empty-sub">Context size and prompt-cache hits will appear here automatically as soon as the model responds in this conversation.</p>
+    </section>
+
+    <div id="dashboard" class="dashboard hidden">
+      <!-- Context Window Card -->
+      <section class="card hero-card">
+        <div class="card-head">
+          <span class="label">Active Context</span>
+          <span id="delta-chip" class="delta-chip"></span>
+        </div>
+        <div class="hero-values">
+          <div class="hero-main">
+            <span id="ctx-current" class="big-num">0</span>
+            <span id="ctx-limit" class="limit-text">/ 1.0M tokens</span>
+          </div>
+          <span id="ctx-pct" class="pct-pill">0%</span>
+        </div>
+        <div class="bar-track" aria-label="Context window usage">
+          <div id="ctx-bar" class="bar-fill" style="width: 0%"></div>
+        </div>
+        <div class="bar-legend">
+          <span id="ctx-breakdown" class="muted"></span>
+          <span id="compactions-badge" class="muted"></span>
+        </div>
+      </section>
+
+      <!-- Cache Hit Metrics -->
+      <section class="grid-2">
+        <div class="card metric-card">
+          <div class="card-head">
+            <span class="label">Last Step Cache</span>
+            <span id="cache-state-tag" class="mini-tag">—</span>
+          </div>
+          <div id="last-cache-pct" class="metric-num">—</div>
+          <div class="split-bar" title="Cached vs Fresh tokens on last step">
+            <div id="split-cached" class="split-cached" style="width: 0%"></div>
+            <div id="split-fresh" class="split-fresh" style="width: 0%"></div>
+          </div>
+          <div id="last-cache-sub" class="metric-sub muted">—</div>
+        </div>
+
+        <div class="card metric-card">
+          <div class="card-head">
+            <span class="label">Session Cache</span>
+            <span id="warm-tag" class="mini-tag neutral">Warm avg</span>
+          </div>
+          <div id="session-cache-pct" class="metric-num">—</div>
+          <div class="split-bar" title="Cumulative cached vs fresh tokens">
+            <div id="sess-split-cached" class="split-cached" style="width: 0%"></div>
+            <div id="sess-split-fresh" class="split-fresh" style="width: 0%"></div>
+          </div>
+          <div id="session-cache-sub" class="metric-sub muted">—</div>
+        </div>
+      </section>
+
+      <!-- Cache Timer & Session Summary -->
+      <section class="card timer-card">
+        <div class="timer-top">
+          <div class="timer-left">
+            <span class="label">Cache Window</span>
+            <span id="timer-status" class="timer-status">—</span>
+          </div>
+          <span id="timer-clock" class="timer-clock mono">—</span>
+        </div>
+        <div class="timer-track" aria-label="Estimated prompt cache warmth">
+          <div id="timer-bar" class="timer-fill" style="width: 0%"></div>
+        </div>
+        <div class="timer-foot">
+          <span class="muted small">Turns / Steps: <strong id="stat-turns" class="foot-val">—</strong></span>
+          <span class="muted small">Output: <strong id="stat-output" class="foot-val">—</strong></span>
+        </div>
+      </section>
+
+      <!-- Trend Chart -->
+      <section class="card chart-card">
+        <div class="card-head">
+          <span class="label">Context &amp; Cache Trend</span>
+          <div class="legend-inline">
+            <span class="leg-item"><span class="swatch cached"></span>Cached</span>
+            <span class="leg-item"><span class="swatch fresh"></span>Fresh</span>
+          </div>
+        </div>
+        <div id="chart-wrap" class="chart-wrap"></div>
+      </section>
+
+      <!-- Step-by-Step Table -->
+      <section class="card steps-card">
+        <div class="card-head">
+          <span class="label">Recent Model Steps</span>
+          <span id="steps-count" class="muted small"></span>
+        </div>
+        <div id="steps-list" class="steps-list"></div>
+      </section>
+    </div>
+  </main>
+
+  <script src="/app.js?v=2"></script>
+</body>
+</html>
