@@ -1,6 +1,9 @@
 {
   "name": "context_monitor",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "type": "module",
-  "description": "Live context window and prompt-cache monitor sidecar for Antigravity"
+  "description": "Live context window and prompt-cache monitor sidecar for Antigravity",
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
 }

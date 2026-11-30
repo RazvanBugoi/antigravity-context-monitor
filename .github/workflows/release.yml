@@ -1,0 +1,90 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [18, 20]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Syntax check JS/MJS files
+        run: node --check sidecars/monitor/main.mjs sidecars/monitor/parser.mjs sidecars/monitor/app.js
+
+      - name: Run zero-dependency unit tests
+        run: node --test sidecars/monitor/test/*.test.mjs
+
+      - name: Validate JSON manifests & version sync
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const plugin = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            const sidecar = JSON.parse(fs.readFileSync("sidecars/monitor/sidecar.json", "utf8"));
+            const pkg = JSON.parse(fs.readFileSync("sidecars/monitor/package.json", "utf8"));
+            if (!plugin.version || plugin.version !== pkg.version) {
+              throw new Error(`Version mismatch: plugin.json=${plugin.version}, package.json=${pkg.version}`);
+            }
+            if (!sidecar.command || !Array.isArray(sidecar.ui_config?.views)) {
+              throw new Error("Invalid sidecar.json structure");
+            }
+            console.log(`Manifests valid at v${plugin.version}`);
+          '
+
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches plugin.json version
+        run: |
+          PLUGIN_VER=$(node -p 'JSON.parse(require("node:fs").readFileSync("plugin.json", "utf8")).version')
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [ "$PLUGIN_VER" != "$TAG_VER" ]; then
+            echo "Tag ($TAG_VER) does not match plugin.json version ($PLUGIN_VER)"
+            exit 1
+          fi
+
+      - name: Build context-monitor.zip
+        run: |
+          STAGE=$(mktemp -d)
+          PKG="$STAGE/context-monitor"
+          mkdir -p "$PKG/sidecars/monitor"
+          cp plugin.json README.md LICENSE "$PKG/"
+          cp -R assets "$PKG/assets"
+          cp sidecars/monitor/app.js \
+             sidecars/monitor/index.html \
+             sidecars/monitor/main.mjs \
+             sidecars/monitor/package.json \
+             sidecars/monitor/parser.mjs \
+             sidecars/monitor/sidecar.json \
+             sidecars/monitor/styles.css \
+             "$PKG/sidecars/monitor/"
+          (cd "$STAGE" && zip -r "$GITHUB_WORKSPACE/context-monitor.zip" context-monitor)
+          sha256sum context-monitor.zip > context-monitor.zip.sha256
+          rm -rf "$STAGE"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            context-monitor.zip \
+            context-monitor.zip.sha256 \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes

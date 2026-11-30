@@ -10,13 +10,13 @@ A lightweight, read-only Antigravity sidecar plugin that tracks **context window
 
 ## Features
 
-- **Active context meter:** live token count, context window fill percentage, step-to-step token delta, and automatic compaction detection.
+- **Active context meter & headroom:** live token count, context window fill percentage, remaining tokens and estimated steps left, step-to-step token delta, and automatic compaction detection (with inferred-window note).
 - **Prompt-cache hit tracking:** last-step and cumulative session cache hit percentages, warm-cache average (excluding the cold first turn), inline green/blue `cached` vs. `fresh` swatches, and interactive hover/focus popovers on split bars.
-- **Cache freshness timer:** tracks elapsed time since the last model response (5-minute TTL countdown for Claude models; hot/warm/cold freshness window for Gemini implicit caching), plus session output and media counts.
-- **Scaled trend chart & rich tooltips:** stacked cached vs. fresh (uncached) token bar chart with nice-step Y-axis ticks, dashed gridlines, step range, and instant viewport-clamped hover/focus tooltips showing exact token counts, step delta, tools, returns, and media.
-- **Readable step log & tool/media signals:** per-step token breakdown, cache hit % badge with explanatory tooltip, and wrapping chips for tool calls, incoming tool returns, and multimodal media attachments parsed from local `transcript.jsonl` records.
-- **Responsive side-pane layout & theme sync:** container queries adapt cleanly down to narrow sidebars (`<330px`) with automatic light/dark theme sync and AA-compliant contrast.
-- **Zero dependencies & 100% local:** pure Node.js ESM (`main.mjs`) + plain HTML/CSS/JS. Makes no external network calls — it only reads local `transcript.jsonl` files under `~/.gemini/*/brain/` and queries conversation titles via `agentapi`.
+- **Model-aware cache freshness timer:** tracks elapsed time since the last model response (5-minute TTL countdown for Claude models, hot/warm/cold freshness window for Gemini implicit caching, and OpenAI / generic fallbacks), plus session output, media, and aggregated subagent token counts (`invoke_subagent`).
+- **Interactive trend chart & rich tooltips:** stacked cached vs. fresh (uncached) token bar chart with nice-step Y-axis ticks, dashed gridlines, compaction & model-switch bar markers, click-to-jump step linking, and instant viewport-clamped tooltips showing exact token counts, model used, step delta, tools, returns, heavy payloads, and media.
+- **Readable step log & spike attribution:** accurate step counters with a **Show all** toggle, color-coded `Step Δ` spikes, mid-conversation model-switch badges, heaviest incoming tool-return payload sizes (e.g. `read_file 45 KB`), and wrapping chips for tools, returns, and media parsed from local `transcript.jsonl` records.
+- **Responsive side-pane layout & theme sync:** container queries adapt cleanly down to narrow sidebars (`<330px`) with automatic light/dark theme sync, clickable conversation ID copy, and AA-compliant contrast.
+- **Zero dependencies, fast incremental reads & 100% local:** pure Node.js ESM + plain HTML/CSS/JS with incremental byte-offset parsing (`O(new bytes)` on long sessions). Makes no external network calls — it only reads local `transcript.jsonl` files under `~/.gemini/*/brain/` and queries conversation titles via `agentapi`.
 
 ## Requirements
 
@@ -24,6 +24,8 @@ A lightweight, read-only Antigravity sidecar plugin that tracks **context window
 - **Node.js 18+** available on `PATH` (no `npm install` required)
 
 ## Installation
+
+*(Tip: for the fastest install or upgrade without Git, see the [one-line command](#option-1-one-line-install--update-no-git-required) below.)*
 
 ### Option 1: Download the ZIP (no Git required)
 
@@ -63,7 +65,20 @@ If you only want Context Monitor active in a single repository, clone or unzip i
 
 ## Updating
 
-### If you installed with Git
+### Option 1: One-line install / update (no Git required)
+
+Downloads the latest `context-monitor.zip` release and extracts it into `~/.gemini/config/plugins/` (also works for a fresh install):
+
+- **macOS / Linux:**
+  ```bash
+  mkdir -p ~/.gemini/config/plugins && curl -fsSL -L https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest/download/context-monitor.zip -o /tmp/cm.zip && unzip -o /tmp/cm.zip -d ~/.gemini/config/plugins/ && rm -f /tmp/cm.zip
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  $p = "$env:USERPROFILE\.gemini\config\plugins"; New-Item -ItemType Directory -Force -Path $p | Out-Null; $z = "$env:TEMP\cm.zip"; Invoke-WebRequest -Uri "https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest/download/context-monitor.zip" -OutFile $z; Expand-Archive -Force -Path $z -DestinationPath $p; Remove-Item $z
+  ```
+
+### Option 2: If you installed with Git
 
 Pull the latest changes directly inside the plugin folder:
 
@@ -78,7 +93,7 @@ Pull the latest changes directly inside the plugin folder:
 
 *(For a project-only install, run `git -C <your-repo>/.agents/plugins/context-monitor pull` instead.)*
 
-### If you installed from the ZIP
+### Option 3: If you installed from the ZIP
 
 1. Download the latest `context-monitor.zip` from the [latest release](https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest).
 2. Unzip it into your plugins folder, overwriting the existing `context-monitor` directory:
@@ -110,7 +125,7 @@ Pull the latest changes directly inside the plugin folder:
 
 ## How It Works
 
-The plugin registers a single read-only sidecar ([`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs)) exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript file's `mtime`, size, and inode so idle polling is near-zero overhead.
+The plugin registers a single read-only sidecar ([`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs) + [`sidecars/monitor/parser.mjs`](sidecars/monitor/parser.mjs)) exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript file's `mtime`, size, inode, and any subagent transcripts, using incremental byte-offset reads so idle polling is near-zero overhead.
 
 ## License
 

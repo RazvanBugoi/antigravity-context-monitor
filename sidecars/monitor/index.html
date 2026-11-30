@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Context Monitor</title>
   <script src="/preload.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=3">
+  <link rel="stylesheet" href="/styles.css?v={{VERSION}}">
 </head>
 <body>
   <main class="shell">
@@ -20,7 +20,12 @@
         </div>
         <div class="meta-row">
           <span id="model-badge" class="badge">—</span>
-          <span id="conv-id" class="mono muted"></span>
+          <button
+            id="conv-id"
+            class="conv-id-btn mono muted"
+            type="button"
+            title="Click to copy full conversation ID"
+          ></button>
         </div>
       </div>
     </header>
@@ -41,7 +46,7 @@
         <div class="hero-values">
           <div class="hero-main">
             <span id="ctx-current" class="big-num">0</span>
-            <span id="ctx-limit" class="limit-text">/ 1.0M tokens</span>
+            <span id="ctx-limit" class="limit-text" tabindex="0" data-tt="ctx-limit">/ 1.0M tokens</span>
           </div>
           <span id="ctx-pct" class="pct-pill">0%</span>
         </div>
@@ -50,7 +55,10 @@
         </div>
         <div class="bar-legend">
           <span id="ctx-breakdown" class="muted"></span>
-          <span id="compactions-badge" class="muted"></span>
+          <div class="bar-legend-right">
+            <span id="headroom-badge" class="muted"></span>
+            <span id="compactions-badge" class="muted"></span>
+          </div>
         </div>
       </section>
 
@@ -99,6 +107,7 @@
           <span class="muted small">Turns / Steps: <strong id="stat-turns" class="foot-val">—</strong></span>
           <span class="muted small">Output: <strong id="stat-output" class="foot-val">—</strong></span>
           <span id="stat-media-wrap" class="muted small hidden" tabindex="0" data-tt="media-summary">Media: <strong id="stat-media" class="foot-val">0</strong></span>
+          <span id="stat-subagents-wrap" class="muted small hidden" tabindex="0" data-tt="subagents">Subagents: <strong id="stat-subagents" class="foot-val">0</strong></span>
         </div>
       </section>
 
@@ -133,15 +142,23 @@
       <section class="card steps-card">
         <div class="card-head">
           <span class="label">Recent Model Steps</span>
-          <span id="steps-count" class="muted small"></span>
+          <div class="steps-head-right">
+            <span id="steps-count" class="muted small"></span>
+            <button id="steps-toggle" class="link-btn hidden" type="button"></button>
+          </div>
         </div>
         <div id="steps-list" class="steps-list"></div>
       </section>
     </div>
+
+    <footer class="cm-footer muted small">
+      <span id="plugin-version">Context Monitor</span>
+      <span>100% local · <a href="https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest" target="_blank" rel="noopener noreferrer">Releases ↗</a></span>
+    </footer>
   </main>
 
   <div id="cm-tooltip" class="cm-tooltip hidden" role="tooltip"></div>
 
-  <script src="/app.js?v=3"></script>
+  <script src="/app.js?v={{VERSION}}"></script>
 </body>
 </html>
