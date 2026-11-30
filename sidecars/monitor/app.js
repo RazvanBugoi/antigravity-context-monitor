@@ -311,6 +311,10 @@
     }
   });
 
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && activeTipTarget) hideTooltip();
+  });
+
   window.addEventListener('scroll', hideTooltip, true);
 
   function renderFreshness() {
@@ -563,13 +567,14 @@
     const mediaWrap = $('stat-media-wrap');
     if ((snap.totals.mediaItems || 0) > 0) {
       mediaWrap.classList.remove('hidden');
-      $('stat-media').textContent = `${snap.totals.mediaItems} img`;
+      $('stat-media').textContent = String(snap.totals.mediaItems);
     } else {
       mediaWrap.classList.add('hidden');
     }
 
     renderChart(snap.steps);
     renderSteps(snap.steps);
+    if (activeTipTarget && !activeTipTarget.isConnected) hideTooltip();
   }
 
   function setLive(ok, detail = '') {

@@ -544,7 +544,7 @@ body {
 .chart-stage {
   display: grid;
   grid-template-columns: auto 1fr;
-  gap: 7px;
+  gap: 5px 7px;
   align-items: stretch;
   padding-top: 4px;
 }
@@ -600,11 +600,10 @@ body {
 }
 
 .chart-x {
+  grid-column: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
-  margin-top: 5px;
-  padding-left: 35px;
   font-family: var(--cm-mono);
   font-size: 9.5px;
   font-variant-numeric: tabular-nums;
