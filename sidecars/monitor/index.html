@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Context Monitor</title>
   <script src="/preload.js"></script>
-  <link rel="stylesheet" href="/styles.css?v=2">
+  <link rel="stylesheet" href="/styles.css?v=3">
 </head>
 <body>
   <main class="shell">
@@ -62,9 +62,9 @@
             <span id="cache-state-tag" class="mini-tag">—</span>
           </div>
           <div id="last-cache-pct" class="metric-num">—</div>
-          <div class="split-bar" title="Cached vs Fresh tokens on last step">
-            <div id="split-cached" class="split-cached" style="width: 0%"></div>
-            <div id="split-fresh" class="split-fresh" style="width: 0%"></div>
+          <div class="split-bar" aria-label="Last step cached vs uncached tokens">
+            <div id="split-cached" class="split-cached" tabindex="0" data-tt="last-cached" style="width: 0%"></div>
+            <div id="split-fresh" class="split-fresh" tabindex="0" data-tt="last-fresh" style="width: 0%"></div>
           </div>
           <div id="last-cache-sub" class="metric-sub muted">—</div>
         </div>
@@ -75,9 +75,9 @@
             <span id="warm-tag" class="mini-tag neutral">Warm avg</span>
           </div>
           <div id="session-cache-pct" class="metric-num">—</div>
-          <div class="split-bar" title="Cumulative cached vs fresh tokens">
-            <div id="sess-split-cached" class="split-cached" style="width: 0%"></div>
-            <div id="sess-split-fresh" class="split-fresh" style="width: 0%"></div>
+          <div class="split-bar" aria-label="Cumulative cached vs uncached tokens">
+            <div id="sess-split-cached" class="split-cached" tabindex="0" data-tt="sess-cached" style="width: 0%"></div>
+            <div id="sess-split-fresh" class="split-fresh" tabindex="0" data-tt="sess-fresh" style="width: 0%"></div>
           </div>
           <div id="session-cache-sub" class="metric-sub muted">—</div>
         </div>
@@ -98,6 +98,7 @@
         <div class="timer-foot">
           <span class="muted small">Turns / Steps: <strong id="stat-turns" class="foot-val">—</strong></span>
           <span class="muted small">Output: <strong id="stat-output" class="foot-val">—</strong></span>
+          <span id="stat-media-wrap" class="muted small hidden" tabindex="0" data-tt="media-summary">Media: <strong id="stat-media" class="foot-val">0</strong></span>
         </div>
       </section>
 
@@ -107,10 +108,25 @@
           <span class="label">Context &amp; Cache Trend</span>
           <div class="legend-inline">
             <span class="leg-item"><span class="swatch cached"></span>Cached</span>
-            <span class="leg-item"><span class="swatch fresh"></span>Fresh</span>
+            <span class="leg-item"><span class="swatch fresh"></span>Fresh (Uncached)</span>
           </div>
         </div>
-        <div id="chart-wrap" class="chart-wrap"></div>
+        <div class="chart-stage">
+          <div id="chart-y" class="chart-y" aria-hidden="true">
+            <span id="chart-y-max">0</span>
+            <span id="chart-y-mid">0</span>
+            <span>0</span>
+          </div>
+          <div class="chart-plot">
+            <div class="chart-grid" aria-hidden="true">
+              <div class="chart-grid-line"></div>
+              <div class="chart-grid-line"></div>
+              <div class="chart-grid-line"></div>
+            </div>
+            <div id="chart-wrap" class="chart-wrap"></div>
+          </div>
+          <div id="chart-axis-x" class="chart-x muted"></div>
+        </div>
       </section>
 
       <!-- Step-by-Step Table -->
@@ -124,6 +140,8 @@
     </div>
   </main>
 
-  <script src="/app.js?v=2"></script>
+  <div id="cm-tooltip" class="cm-tooltip hidden" role="tooltip"></div>
+
+  <script src="/app.js?v=3"></script>
 </body>
 </html>

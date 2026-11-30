@@ -110,9 +110,17 @@ function parseTranscript(filePath) {
   let totalFreshInput = 0;
   let totalCacheRead = 0;
   let totalOutput = 0;
+  let totalToolCalls = 0;
+  let totalToolReturns = 0;
+  let totalMediaItems = 0;
+  let mediaSteps = 0;
   let compactions = 0;
   let latestModel = '';
   let prevTotalContext = 0;
+
+  let pendingToolReturns = 0;
+  let pendingMediaCount = 0;
+  let pendingMediaTypes = new Set();
 
   for (const line of lines) {
     if (!line || line[0] !== '{') continue;
@@ -125,6 +133,25 @@ function parseTranscript(filePath) {
 
     if (obj.type === 'USER_INPUT') {
       userTurns += 1;
+      if (Array.isArray(obj.media) && obj.media.length > 0) {
+        pendingMediaCount += obj.media.length;
+        for (const m of obj.media) {
+          if (m?.mime_type) pendingMediaTypes.add(String(m.mime_type));
+        }
+      }
+      continue;
+    }
+
+    if (obj.type === 'GENERIC') {
+      if (obj.source === 'MODEL' || obj.source === 'TOOL') {
+        pendingToolReturns += 1;
+      }
+      if (Array.isArray(obj.media) && obj.media.length > 0) {
+        pendingMediaCount += obj.media.length;
+        for (const m of obj.media) {
+          if (m?.mime_type) pendingMediaTypes.add(String(m.mime_type));
+        }
+      }
       continue;
     }
 
@@ -151,6 +178,10 @@ function parseTranscript(filePath) {
         ? obj.tool_calls.map((t) => t?.name).filter(Boolean)
         : [];
 
+      const stepToolReturns = pendingToolReturns;
+      const stepMediaCount = pendingMediaCount;
+      const stepMediaTypes = [...pendingMediaTypes];
+
       steps.push({
         stepIndex: typeof obj.step_index === 'number' ? obj.step_index : steps.length,
         turnNum: steps.length + 1,
@@ -164,13 +195,24 @@ function parseTranscript(filePath) {
         delta,
         compacted,
         toolsCount: tools.length,
-        tools: tools.slice(0, 4),
+        tools: tools.slice(0, 8),
+        toolReturnsCount: stepToolReturns,
+        mediaCount: stepMediaCount,
+        mediaTypes: stepMediaTypes,
       });
 
       totalFreshInput += fresh;
       totalCacheRead += cachedTok;
       totalOutput += outTok;
+      totalToolCalls += tools.length;
+      totalToolReturns += stepToolReturns;
+      totalMediaItems += stepMediaCount;
+      if (stepMediaCount > 0) mediaSteps += 1;
       prevTotalContext = totalContext;
+
+      pendingToolReturns = 0;
+      pendingMediaCount = 0;
+      pendingMediaTypes = new Set();
     }
   }
 
@@ -210,6 +252,10 @@ function parseTranscript(filePath) {
       output: totalOutput,
       sessionCacheHitPct,
       warmCacheHitPct,
+      toolCalls: totalToolCalls,
+      toolReturns: totalToolReturns,
+      mediaItems: totalMediaItems,
+      mediaSteps,
     },
     steps: steps.slice(-40),
   };
