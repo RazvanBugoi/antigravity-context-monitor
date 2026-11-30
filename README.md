@@ -11,11 +11,12 @@ A lightweight, read-only Antigravity sidecar plugin that tracks **context window
 ## Features
 
 - **Active context meter:** live token count, context window fill percentage, step-to-step token delta, and automatic compaction detection.
-- **Prompt-cache hit tracking:** last-step and cumulative session cache hit percentages, plus a warm-cache average (excluding the cold first turn).
-- **Cache freshness timer:** tracks elapsed time since the last model response (5-minute TTL countdown for Claude models; hot/warm/cold freshness window for Gemini implicit caching).
-- **Trend chart & step log:** visual stacked bar chart (cached vs. fresh tokens) and a per-step breakdown of tokens, cache hit %, and tool calls.
+- **Prompt-cache hit tracking:** last-step and cumulative session cache hit percentages, warm-cache average (excluding the cold first turn), inline green/blue `cached` vs. `fresh` swatches, and interactive hover/focus popovers on split bars.
+- **Cache freshness timer:** tracks elapsed time since the last model response (5-minute TTL countdown for Claude models; hot/warm/cold freshness window for Gemini implicit caching), plus session output and media counts.
+- **Scaled trend chart & rich tooltips:** stacked cached vs. fresh (uncached) token bar chart with nice-step Y-axis ticks, dashed gridlines, step range, and instant viewport-clamped hover/focus tooltips showing exact token counts, step delta, tools, returns, and media.
+- **Readable step log & tool/media signals:** per-step token breakdown, cache hit % badge with explanatory tooltip, and wrapping chips for tool calls, incoming tool returns, and multimodal media attachments parsed from local `transcript.jsonl` records.
+- **Responsive side-pane layout & theme sync:** container queries adapt cleanly down to narrow sidebars (`<330px`) with automatic light/dark theme sync and AA-compliant contrast.
 - **Zero dependencies & 100% local:** pure Node.js ESM (`main.mjs`) + plain HTML/CSS/JS. Makes no external network calls — it only reads local `transcript.jsonl` files under `~/.gemini/*/brain/` and queries conversation titles via `agentapi`.
-- **Automatic light/dark theme sync** with Antigravity's UI.
 
 ## Requirements
 
