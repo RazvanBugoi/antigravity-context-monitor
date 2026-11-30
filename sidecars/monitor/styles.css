@@ -8,11 +8,11 @@
   --cm-track: color-mix(in srgb, var(--cm-fg) 10%, transparent);
   --cm-primary: var(--primary, #2563eb);
   --cm-cached: #2da44e;
-  --cm-cached-text: #1a7f37;
+  --cm-cached-text: #15692d;
   --cm-fresh: #3b82f6;
   --cm-fresh-text: #1d4ed8;
   --cm-warn: #d97706;
-  --cm-warn-text: #b45309;
+  --cm-warn-text: #92400e;
   --cm-danger: #dc2626;
   --cm-danger-text: #b91c1c;
   --cm-font: var(--font-family, "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
@@ -21,6 +21,7 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --cm-primary: var(--primary, #60a5fa);
   --cm-cached: #4ade80;
   --cm-cached-text: #4ade80;
   --cm-fresh: #60a5fa;
@@ -717,7 +718,8 @@ body {
 .steps-head-right {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 4px 8px;
 }
 
 .link-btn {
@@ -959,6 +961,7 @@ body {
   z-index: 200;
   pointer-events: none;
   max-width: min(260px, calc(100vw - 16px));
+  overflow: hidden;
   background: var(--cm-card);
   color: var(--cm-fg);
   border: 1px solid var(--cm-border);
@@ -995,6 +998,9 @@ body {
   gap: 5px;
   color: var(--cm-fg-muted);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tt-v {
@@ -1002,6 +1008,7 @@ body {
   font-weight: 600;
   text-align: right;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tt-note {

@@ -918,7 +918,7 @@
     if (data) {
       try {
         if (!data.unchanged) {
-          if (data.etag) etag = data.etag;
+          etag = data.etag || '';
           render(data);
         } else {
           renderFreshness();

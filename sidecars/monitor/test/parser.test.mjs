@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, appendFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, appendFileSync, writeFileSync, rmSync, mkdirSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -251,7 +251,7 @@ test('incremental parsing handles cache hits, partial UTF-8 appends, truncation,
     assert.equal(snapTrunc.modelSteps, 1);
     assert.equal(snapTrunc.currentContext, 300);
 
-    // Replacing file (new inode via unlink + write or temp rename) resets cleanly
+    // Replacing file in-place (new inode via rename) resets cleanly for the same path
     const tmpFile = join(dir, 'replacement.jsonl');
     writeFileSync(
       tmpFile,
@@ -263,9 +263,15 @@ test('incremental parsing handles cache hits, partial UTF-8 appends, truncation,
         output_tokens: 80,
       }) + '\n'
     );
-    const snapNew = parseTranscriptIncremental(tmpFile, cache);
+    renameSync(tmpFile, p);
+    const snapNew = parseTranscriptIncremental(p, cache);
     assert.equal(snapNew.modelSteps, 1);
     assert.equal(snapNew.currentContext, 10_000);
+
+    // Missing file deletes stale cache entry
+    rmSync(p);
+    assert.equal(parseTranscriptIncremental(p, cache), null);
+    assert.equal(cache.has(p), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

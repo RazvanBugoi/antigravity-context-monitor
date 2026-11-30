@@ -377,6 +377,7 @@ export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
   try {
     st = statSync(filePath);
   } catch {
+    cacheMap.delete(filePath);
     return null;
   }
 
