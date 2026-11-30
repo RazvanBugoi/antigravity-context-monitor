@@ -19,6 +19,9 @@
   let lastErr = '';
   let tooltipEl = null;
   let activeTipTarget = null;
+  let showAllSteps = false;
+  let copyTimer = 0;
+  let highlightTimer = 0;
   const stepByTurn = new Map();
 
   const getConvId = () => window.sidecar?.conversationId || params.get('conversationId') || '';
@@ -71,6 +74,14 @@
     return `${d > 0 ? '+' : '-'}${fmtTokens(Math.abs(d))} this step`;
   }
 
+  function fmtBytes(bytes) {
+    const b = Math.max(0, Number(bytes) || 0);
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 10 * 1024) return `${Math.round(b / 1024)} KB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${Math.round(b)} B`;
+  }
+
   function fmtClock(iso) {
     if (!iso) return '';
     const d = new Date(iso);
@@ -96,6 +107,12 @@
     }[c]));
   }
 
+  function cacheTier(pct) {
+    if (pct >= 70) return 'good';
+    if (pct >= 30) return 'mid';
+    return 'cold';
+  }
+
   function niceScaleMax(rawMax) {
     const v = Math.max(1, Number(rawMax) || 1);
     const exp = Math.pow(10, Math.floor(Math.log10(v)));
@@ -114,6 +131,51 @@
     else nice = 10;
     return nice * exp;
   }
+
+  // Clickable conversation ID copy
+  function restoreConvIdLabel() {
+    const btn = $('conv-id');
+    if (!btn) return;
+    const id = lastSnap?.conversationId || getConvId();
+    btn.textContent = id ? id.slice(0, 8) : '';
+    btn.classList.remove('copied');
+  }
+
+  async function copyConvId() {
+    const id = lastSnap?.conversationId || getConvId();
+    const btn = $('conv-id');
+    if (!id || !btn) return;
+    let ok = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(id);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      const ta = document.createElement('textarea');
+      ta.value = id;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        ok = document.execCommand('copy');
+      } catch {
+        ok = false;
+      }
+      ta.remove();
+    }
+    if (!ok) return;
+    clearTimeout(copyTimer);
+    btn.textContent = 'Copied';
+    btn.classList.add('copied');
+    copyTimer = setTimeout(restoreConvIdLabel, 1200);
+  }
+
+  $('conv-id')?.addEventListener('click', copyConvId);
 
   // Shared floating tooltip with viewport clamping
   function getTooltipEl() {
@@ -156,6 +218,22 @@
     el.style.top = `${Math.round(y)}px`;
   }
 
+  function buildCtxLimitTooltip() {
+    if (!lastSnap?.hasData) return '';
+    const rows = [
+      `<div class="tt-head"><span>Context Window</span><span>${fmtExact(lastSnap.contextWindow)}</span></div>`,
+      `<div class="tt-row"><span class="tt-k">Model</span><span class="tt-v">${esc(lastSnap.modelLabel || lastSnap.model || 'Unknown')}</span></div>`,
+      `<div class="tt-row"><span class="tt-k">Remaining</span><span class="tt-v">${fmtExact(lastSnap.remainingTokens)}</span></div>`,
+    ];
+    if (lastSnap.avgStepDelta) {
+      rows.push(`<div class="tt-row"><span class="tt-k">Recent avg +Δ</span><span class="tt-v">${fmtExact(lastSnap.avgStepDelta)}/step</span></div>`);
+    }
+    rows.push(
+      '<div class="tt-note">Window size is inferred from the active model ID (transcripts do not emit model max_tokens).</div>'
+    );
+    return rows.join('');
+  }
+
   function buildSplitTooltip(scope, segment) {
     if (!lastSnap?.hasData) return '';
     const isLast = scope === 'last';
@@ -182,6 +260,10 @@
     const clock = fmtClock(s.createdAt);
     const compactNote = s.compacted ? ' · Compacted' : '';
     let extra = '';
+    if (s.modelLabel) {
+      const sw = s.modelSwitched && s.prevModelLabel ? ` (from ${s.prevModelLabel})` : '';
+      extra += `<div class="tt-note">Model: ${esc(s.modelLabel)}${esc(sw)}</div>`;
+    }
     if (s.toolsCount > 0) {
       const more = s.toolsCount > s.tools.length ? ` (+${s.toolsCount - s.tools.length})` : '';
       extra += `<div class="tt-note">Tools (${s.toolsCount}): ${esc(s.tools.join(', '))}${more}</div>`;
@@ -194,6 +276,10 @@
         parts.push(`${s.mediaCount} media${types}`);
       }
       extra += `<div class="tt-note">Incoming before step: ${esc(parts.join(' · '))}</div>`;
+    }
+    if (s.heavyReturns?.length > 0) {
+      const list = s.heavyReturns.map((p) => `${p.tool} (${fmtBytes(p.bytes)})`).join(', ');
+      extra += `<div class="tt-note">Top payloads: ${esc(list)}</div>`;
     }
     return `<div class="tt-head"><span>Step #${s.turnNum}${compactNote}</span><span class="muted">${esc(clock)}</span></div>
       <div class="tt-row"><span class="tt-k">Total context</span><span class="tt-v">${fmtExact(s.totalContext)}</span></div>
@@ -220,6 +306,16 @@
       <div class="tt-note">Antigravity transcripts log aggregate input/cache/output tokens only (no separate tool or image token split). Use Step Δ to gauge image &amp; tool impact.</div>`;
   }
 
+  function buildPayloadTooltip(s) {
+    if (!s?.heavyReturns?.length) return '';
+    const rows = s.heavyReturns
+      .map((p) => `<div class="tt-row"><span class="tt-k">${esc(p.tool)}</span><span class="tt-v">${fmtBytes(p.bytes)}</span></div>`)
+      .join('');
+    return `<div class="tt-head"><span>Step #${s.turnNum} Heavy Payloads</span><span>${fmtBytes(s.incomingBytes)}</span></div>
+      ${rows}
+      <div class="tt-note">Raw text size of tool returns received right before this step (4 KB text ≈ 1k tokens).</div>`;
+  }
+
   function buildMediaSummaryTooltip() {
     if (!lastSnap?.totals) return '';
     return `<div class="tt-head"><span>Multimodal &amp; Tool Signals</span><span>${lastSnap.totals.mediaItems} media</span></div>
@@ -228,14 +324,39 @@
       <div class="tt-note">Antigravity transcripts do not expose separate tool_tokens or multimodal_tokens counters — check Step Δ on media-tagged steps to spot visual token spikes.</div>`;
   }
 
+  function buildSubagentsTooltip() {
+    const sub = lastSnap?.subagents;
+    if (!sub || !sub.count) return '';
+    const items = (sub.items || []).slice(0, 6);
+    const listHtml = items
+      .map((it) => {
+        const label = it.role ? `${it.role}` : it.id.slice(0, 8);
+        const right = it.steps > 0
+          ? `${fmtTokens(it.totalInput)} · ${it.cacheHitPct.toFixed(0)}%`
+          : it.modelLabel || 'Pending';
+        return `<div class="tt-row"><span class="tt-k">${esc(label)}</span><span class="tt-v">${esc(right)}</span></div>`;
+      })
+      .join('');
+    const more = sub.items.length > items.length
+      ? `<div class="tt-note">+${sub.items.length - items.length} more subagent${sub.items.length - items.length === 1 ? '' : 's'}</div>`
+      : '';
+    return `<div class="tt-head"><span>Subagents (${sub.count})</span><span>${fmtTokens(sub.totalInput)} in</span></div>
+      <div class="tt-row"><span class="tt-k">Combined cache hit</span><span class="tt-v">${sub.cacheHitPct.toFixed(1)}%</span></div>
+      <div class="tt-row"><span class="tt-k">Steps / Output</span><span class="tt-v">${sub.steps} / ${fmtTokens(sub.output)}</span></div>
+      <div class="tt-note" style="margin-bottom:3px">Child transcripts in this session:</div>
+      ${listHtml}${more}`;
+  }
+
   function buildTooltipHtml(target) {
     const key = target.dataset.tt;
     if (!key) return '';
+    if (key === 'ctx-limit') return buildCtxLimitTooltip();
     if (key === 'last-cached') return buildSplitTooltip('last', 'cached');
     if (key === 'last-fresh') return buildSplitTooltip('last', 'fresh');
     if (key === 'sess-cached') return buildSplitTooltip('sess', 'cached');
     if (key === 'sess-fresh') return buildSplitTooltip('sess', 'fresh');
     if (key === 'media-summary') return buildMediaSummaryTooltip();
+    if (key === 'subagents') return buildSubagentsTooltip();
     if (key === 'bar') {
       const s = stepByTurn.get(Number(target.dataset.turn));
       return s ? buildStepChartTooltip(s) : '';
@@ -247,6 +368,10 @@
     if (key === 'media') {
       const s = stepByTurn.get(Number(target.dataset.turn));
       return s ? buildMediaTooltip(s) : '';
+    }
+    if (key === 'payload') {
+      const s = stepByTurn.get(Number(target.dataset.turn));
+      return s ? buildPayloadTooltip(s) : '';
     }
     if (key === 'tools-more') {
       const s = stepByTurn.get(Number(target.dataset.turn));
@@ -272,6 +397,13 @@
   }
 
   document.addEventListener('pointerover', (e) => {
+    const stepRow = e.target?.closest?.('.step-row[data-turn]');
+    if (stepRow) {
+      setLinkedBar(Number(stepRow.dataset.turn));
+    } else if (!e.target?.closest?.('.steps-list')) {
+      setLinkedBar(null);
+    }
+
     const target = e.target?.closest?.('[data-tt]');
     if (!target) {
       if (activeTipTarget) hideTooltip();
@@ -295,6 +427,12 @@
   });
 
   document.addEventListener('pointerout', (e) => {
+    const outRow = e.target?.closest?.('.step-row[data-turn]');
+    if (outRow && !e.relatedTarget?.closest?.(`.step-row[data-turn="${outRow.dataset.turn}"]`)) {
+      const nextRow = e.relatedTarget?.closest?.('.step-row[data-turn]');
+      setLinkedBar(nextRow ? Number(nextRow.dataset.turn) : null);
+    }
+
     if (!activeTipTarget) return;
     const related = e.relatedTarget?.closest?.('[data-tt]');
     if (!related) hideTooltip();
@@ -317,6 +455,51 @@
 
   window.addEventListener('scroll', hideTooltip, true);
 
+  // Chart <-> Step linking
+  function setLinkedBar(turnNum) {
+    document.querySelectorAll('.bar-col.bar-linked').forEach((el) => el.classList.remove('bar-linked'));
+    if (turnNum == null) return;
+    const bar = document.querySelector(`.bar-col[data-turn="${turnNum}"]`);
+    if (bar) bar.classList.add('bar-linked');
+  }
+
+  function jumpToStep(turnNum) {
+    if (!lastSnap?.steps?.length) return;
+    let row = document.querySelector(`.step-row[data-turn="${turnNum}"]`);
+    if (!row && !showAllSteps && lastSnap.steps.length > 20) {
+      showAllSteps = true;
+      renderSteps(lastSnap.steps);
+      row = document.querySelector(`.step-row[data-turn="${turnNum}"]`);
+    }
+    if (!row) return;
+    document.querySelectorAll('.step-row.step-highlight').forEach((el) => el.classList.remove('step-highlight'));
+    row.classList.add('step-highlight');
+    row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      row.classList.remove('step-highlight');
+    }, 1600);
+  }
+
+  $('chart-wrap')?.addEventListener('click', (e) => {
+    const bar = e.target?.closest?.('.bar-col[data-turn]');
+    if (bar) jumpToStep(Number(bar.dataset.turn));
+  });
+
+  $('chart-wrap')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const bar = e.target?.closest?.('.bar-col[data-turn]');
+    if (!bar) return;
+    e.preventDefault();
+    jumpToStep(Number(bar.dataset.turn));
+  });
+
+  $('steps-toggle')?.addEventListener('click', () => {
+    if (!lastSnap?.steps?.length) return;
+    showAllSteps = !showAllSteps;
+    renderSteps(lastSnap.steps);
+  });
+
   function renderFreshness() {
     const statusEl = $('timer-status');
     const clockEl = $('timer-clock');
@@ -330,9 +513,12 @@
     }
 
     const elapsedSec = Math.max(0, (Date.now() - new Date(lastSnap.latest.createdAt).getTime()) / 1000);
-    const isClaude = String(lastSnap.model || '').toLowerCase().includes('claude');
+    const modelStr = String(lastSnap.model || '').toLowerCase();
+    const family =
+      lastSnap.modelFamily ||
+      (modelStr.includes('claude') ? 'claude' : modelStr.includes('gemini') ? 'gemini' : 'unknown');
 
-    if (isClaude) {
+    if (family === 'claude') {
       // Claude has a strict 5-minute prompt-cache TTL.
       const ttl = 300;
       const left = Math.max(0, ttl - elapsedSec);
@@ -354,22 +540,62 @@
       return;
     }
 
-    // Gemini uses implicit caching (empirical: 0-2m ~95%+ hot, 2-30m ~60% warm, 30m+ likely cold).
+    if (family === 'openai') {
+      clockEl.textContent = `${fmtDuration(elapsedSec)} ago`;
+      if (elapsedSec < 300) {
+        const pct = 100 - (elapsedSec / 300) * 30;
+        statusEl.textContent = 'Hot (~5m window)';
+        statusEl.className = 'timer-status hot';
+        barEl.style.width = `${pct.toFixed(1)}%`;
+        barEl.className = 'timer-fill';
+      } else if (elapsedSec < 600) {
+        const pct = Math.max(8, 70 - ((elapsedSec - 300) / 300) * 62);
+        statusEl.textContent = 'Warm (5–10m)';
+        statusEl.className = 'timer-status warm';
+        barEl.style.width = `${pct.toFixed(1)}%`;
+        barEl.className = 'timer-fill warm';
+      } else {
+        statusEl.textContent = 'Likely cold';
+        statusEl.className = 'timer-status';
+        barEl.style.width = '0%';
+        barEl.className = 'timer-fill cold';
+      }
+      return;
+    }
+
+    if (family === 'gemini') {
+      // Gemini uses implicit caching (empirical: 0-2m ~95%+ hot, 2-30m ~60% warm, 30m+ likely cold).
+      clockEl.textContent = `${fmtDuration(elapsedSec)} ago`;
+      if (elapsedSec < 120) {
+        const pct = 100 - (elapsedSec / 120) * 20;
+        statusEl.textContent = 'Hot (~95%+ hit)';
+        statusEl.className = 'timer-status hot';
+        barEl.style.width = `${pct.toFixed(1)}%`;
+        barEl.className = 'timer-fill';
+      } else if (elapsedSec < 1800) {
+        const pct = Math.max(6, 80 - ((elapsedSec - 120) / (1800 - 120)) * 74);
+        statusEl.textContent = 'Warm (~60% · implicit)';
+        statusEl.className = 'timer-status warm';
+        barEl.style.width = `${pct.toFixed(1)}%`;
+        barEl.className = 'timer-fill warm';
+      } else {
+        statusEl.textContent = 'Likely cold';
+        statusEl.className = 'timer-status';
+        barEl.style.width = '0%';
+        barEl.className = 'timer-fill cold';
+      }
+      return;
+    }
+
+    // Generic fallback for unknown model families.
     clockEl.textContent = `${fmtDuration(elapsedSec)} ago`;
-    if (elapsedSec < 120) {
-      const pct = 100 - (elapsedSec / 120) * 20; // 100% -> 80%
-      statusEl.textContent = 'Hot (~95%+ hit)';
+    if (elapsedSec < 300) {
+      statusEl.textContent = 'Active';
       statusEl.className = 'timer-status hot';
-      barEl.style.width = `${pct.toFixed(1)}%`;
+      barEl.style.width = '75%';
       barEl.className = 'timer-fill';
-    } else if (elapsedSec < 1800) {
-      const pct = Math.max(6, 80 - ((elapsedSec - 120) / (1800 - 120)) * 74); // 80% -> 6%
-      statusEl.textContent = 'Warm (~60% · implicit)';
-      statusEl.className = 'timer-status warm';
-      barEl.style.width = `${pct.toFixed(1)}%`;
-      barEl.className = 'timer-fill warm';
     } else {
-      statusEl.textContent = 'Likely cold';
+      statusEl.textContent = 'Idle';
       statusEl.className = 'timer-status';
       barEl.style.width = '0%';
       barEl.className = 'timer-fill cold';
@@ -381,23 +607,34 @@
     const yMaxEl = $('chart-y-max');
     const yMidEl = $('chart-y-mid');
     const xAxisEl = $('chart-axis-x');
-    if (!steps || !steps.length) {
+    const chartSteps = Array.isArray(steps) ? steps.slice(-40) : [];
+    if (!chartSteps.length) {
       wrap.innerHTML = '';
       yMaxEl.textContent = '0';
       yMidEl.textContent = '0';
       xAxisEl.innerHTML = '';
       return;
     }
-    const rawMax = Math.max(...steps.map((s) => s.totalContext), 1);
+    const rawMax = Math.max(...chartSteps.map((s) => s.totalContext), 1);
     const scaleMax = niceScaleMax(rawMax);
     yMaxEl.textContent = fmtTokens(scaleMax);
     yMidEl.textContent = fmtTokens(scaleMax / 2);
 
-    wrap.innerHTML = steps.map((s) => {
+    wrap.innerHTML = chartSteps.map((s) => {
       const totalH = Math.max(3, Math.min(100, (s.totalContext / scaleMax) * 100));
       const cachedShare = s.totalContext > 0 ? (s.cacheReadTokens / s.totalContext) * 100 : 0;
       const freshShare = 100 - cachedShare;
-      return `<div class="bar-col" tabindex="0" data-tt="bar" data-turn="${s.turnNum}" aria-label="Step ${s.turnNum}: ${fmtExact(s.totalContext)} tokens, ${s.cacheHitPct}% cache hit">
+      const cls = [
+        'bar-col',
+        s.compacted ? 'compacted-bar' : '',
+        s.modelSwitched ? 'switch-bar' : '',
+      ].filter(Boolean).join(' ');
+      const markers = [];
+      if (s.compacted) markers.push('<span class="bar-marker compacted-dot" aria-hidden="true"></span>');
+      if (s.modelSwitched) markers.push('<span class="bar-marker switch-dot" aria-hidden="true"></span>');
+      const markerHtml = markers.length ? `<div class="bar-markers">${markers.join('')}</div>` : '';
+      return `<div class="${cls}" tabindex="0" data-tt="bar" data-turn="${s.turnNum}" aria-label="Step ${s.turnNum}: ${fmtExact(s.totalContext)} tokens, ${s.cacheHitPct}% cache hit">
+        ${markerHtml}
         <div class="bar-stack" style="height:${totalH.toFixed(2)}%">
           <div class="seg-cached" style="height:${cachedShare.toFixed(2)}%"></div>
           <div class="seg-fresh" style="height:${freshShare.toFixed(2)}%"></div>
@@ -405,28 +642,53 @@
       </div>`;
     }).join('');
 
-    const first = steps[0].turnNum;
-    const last = steps[steps.length - 1].turnNum;
+    const first = chartSteps[0].turnNum;
+    const last = chartSteps[chartSteps.length - 1].turnNum;
     xAxisEl.innerHTML = first === last
-      ? `<span>Step #${first}</span><span>hover bar for exact tokens</span>`
+      ? `<span>Step #${first}</span><span>click bar to jump</span>`
       : `<span>Step #${first}</span><span>Step #${last}</span>`;
   }
 
   function renderSteps(steps) {
     const list = $('steps-list');
-    $('steps-count').textContent = `${steps.length} shown · Cache Hit %`;
-    const recent = [...steps].reverse().slice(0, 20);
+    const toggleBtn = $('steps-toggle');
+    const reversed = [...steps].reverse();
+    const totalCount = lastSnap?.modelSteps || steps.length;
+    const limit = showAllSteps ? reversed.length : 20;
+    const recent = reversed.slice(0, limit);
+
+    $('steps-count').textContent = `Showing ${recent.length} of ${totalCount} · Cache Hit %`;
+    if (reversed.length > 20) {
+      toggleBtn.classList.remove('hidden');
+      toggleBtn.textContent = showAllSteps ? 'Show 20' : `Show all (${reversed.length})`;
+    } else {
+      toggleBtn.classList.add('hidden');
+    }
+
     list.innerHTML = recent.map((s) => {
-      const hitCls = s.cacheHitPct >= 70 ? 'good' : s.cacheHitPct >= 35 ? 'mid' : 'cold';
+      const hitCls = cacheTier(s.cacheHitPct);
       const deltaStr = s.turnNum > 1 ? `(${fmtSignedTokens(s.delta)})` : '';
+      let deltaCls = 'step-delta';
+      if (s.compacted) deltaCls += ' delta-compact';
+      else if (s.delta >= 50_000) deltaCls += ' delta-danger';
+      else if (s.delta >= 20_000) deltaCls += ' delta-warn';
+
       const chips = [];
 
       if (s.compacted) {
         chips.push('<span class="sig-chip compacted">Compacted</span>');
       }
+      if (s.modelSwitched) {
+        chips.push(`<span class="sig-chip switch" title="Switched from ${esc(s.prevModelLabel)}">⇄ ${esc(s.modelLabel)}</span>`);
+      }
       if (s.mediaCount > 0) {
         const label = s.mediaCount === 1 ? '1 media' : `${s.mediaCount} media`;
         chips.push(`<span class="sig-chip media" tabindex="0" data-tt="media" data-turn="${s.turnNum}">🖼 ${label}</span>`);
+      }
+      if (s.heavyReturns?.length > 0 && s.delta >= 5_000) {
+        for (const p of s.heavyReturns.slice(0, 2)) {
+          chips.push(`<span class="sig-chip payload" tabindex="0" data-tt="payload" data-turn="${s.turnNum}">📦 ${esc(p.tool)} ${esc(fmtBytes(p.bytes))}</span>`);
+        }
       }
       if (s.toolReturnsCount > 0) {
         const label = s.toolReturnsCount === 1 ? '1 return' : `${s.toolReturnsCount} returns`;
@@ -445,12 +707,12 @@
 
       const signalsHtml = chips.length ? `<div class="step-signals">${chips.join('')}</div>` : '';
 
-      return `<div class="step-row">
+      return `<div class="step-row" data-turn="${s.turnNum}">
         <div class="step-head">
           <div class="step-head-left">
             <span class="step-num">#${s.turnNum}</span>
             <span class="step-total">${fmtTokens(s.totalContext)}</span>
-            ${deltaStr ? `<span class="step-delta">${esc(deltaStr)}</span>` : ''}
+            ${deltaStr ? `<span class="${deltaCls}">${esc(deltaStr)}</span>` : ''}
             <span class="muted small">${fmtClock(s.createdAt)}</span>
           </div>
           <span class="hit-badge ${hitCls}" tabindex="0" data-tt="hit" data-turn="${s.turnNum}">${s.cacheHitPct.toFixed(1)}%</span>
@@ -476,9 +738,16 @@
       for (const s of snap.steps) stepByTurn.set(s.turnNum, s);
     }
 
+    if (snap.pluginVersion) {
+      $('plugin-version').textContent = `Context Monitor v${snap.pluginVersion}`;
+    }
+
     const convId = snap.conversationId || getConvId();
     $('conv-title').textContent = snap.title || 'Current Conversation';
-    $('conv-id').textContent = convId ? convId.slice(0, 8) : '';
+    const convBtn = $('conv-id');
+    if (convBtn && !convBtn.classList.contains('copied')) {
+      convBtn.textContent = convId ? convId.slice(0, 8) : '';
+    }
 
     if (!snap.hasData) {
       $('model-badge').textContent = 'Idle';
@@ -519,6 +788,15 @@
     deltaEl.className = `delta-chip ${latest.compacted ? 'compacted' : ''}`;
 
     $('ctx-breakdown').textContent = `${fmtTokens(latest.cacheReadTokens)} cached + ${fmtTokens(latest.freshTokens)} fresh`;
+    const headroomParts = [];
+    if (typeof snap.remainingTokens === 'number') {
+      let hr = `${fmtTokens(snap.remainingTokens)} left`;
+      if (snap.estStepsLeft != null && snap.estStepsLeft > 0 && snap.estStepsLeft <= 500) {
+        hr += ` · ~${snap.estStepsLeft} steps`;
+      }
+      headroomParts.push(hr);
+    }
+    $('headroom-badge').textContent = headroomParts.join('');
     $('compactions-badge').textContent = snap.compactions > 0
       ? `${snap.compactions} compaction${snap.compactions === 1 ? '' : 's'}`
       : '';
@@ -527,10 +805,11 @@
     const lastHit = latest.cacheHitPct;
     $('last-cache-pct').textContent = `${lastHit.toFixed(1)}%`;
     const tagEl = $('cache-state-tag');
-    if (lastHit >= 70) {
+    const tier = cacheTier(lastHit);
+    if (tier === 'good') {
       tagEl.textContent = 'Warm hit';
       tagEl.className = 'mini-tag';
-    } else if (lastHit >= 30) {
+    } else if (tier === 'mid') {
       tagEl.textContent = 'Partial';
       tagEl.className = 'mini-tag warn';
     } else {
@@ -572,6 +851,14 @@
       mediaWrap.classList.add('hidden');
     }
 
+    const subWrap = $('stat-subagents-wrap');
+    if (snap.subagents?.count > 0) {
+      subWrap.classList.remove('hidden');
+      $('stat-subagents').textContent = `${snap.subagents.count} (${fmtTokens(snap.subagents.totalInput)})`;
+    } else {
+      subWrap.classList.add('hidden');
+    }
+
     renderChart(snap.steps);
     renderSteps(snap.steps);
     if (activeTipTarget && !activeTipTarget.isConnected) hideTooltip();
@@ -603,6 +890,9 @@
     if (convId !== activeConv) {
       activeConv = convId;
       etag = '';
+      showAllSteps = false;
+      clearTimeout(copyTimer);
+      restoreConvIdLabel();
     }
 
     let data = null;
@@ -628,7 +918,7 @@
     if (data) {
       try {
         if (!data.unchanged) {
-          if (data.etag) etag = data.etag;
+          etag = data.etag || '';
           render(data);
         } else {
           renderFreshness();

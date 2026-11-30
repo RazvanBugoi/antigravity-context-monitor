@@ -8,11 +8,11 @@
   --cm-track: color-mix(in srgb, var(--cm-fg) 10%, transparent);
   --cm-primary: var(--primary, #2563eb);
   --cm-cached: #2da44e;
-  --cm-cached-text: #1a7f37;
+  --cm-cached-text: #15692d;
   --cm-fresh: #3b82f6;
   --cm-fresh-text: #1d4ed8;
   --cm-warn: #d97706;
-  --cm-warn-text: #b45309;
+  --cm-warn-text: #92400e;
   --cm-danger: #dc2626;
   --cm-danger-text: #b91c1c;
   --cm-font: var(--font-family, "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
@@ -21,6 +21,7 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --cm-primary: var(--primary, #60a5fa);
   --cm-cached: #4ade80;
   --cm-cached-text: #4ade80;
   --cm-fresh: #60a5fa;
@@ -225,6 +226,35 @@ body {
   color: var(--cm-fg-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  cursor: help;
+}
+
+.conv-id-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.conv-id-btn:empty {
+  display: none;
+}
+
+.conv-id-btn:hover,
+.conv-id-btn:focus-visible {
+  background: color-mix(in srgb, var(--cm-fg) 8%, transparent);
+  color: var(--cm-fg);
+  outline: none;
+}
+
+.conv-id-btn.copied {
+  color: var(--cm-cached-text);
+  font-weight: 600;
 }
 
 .pct-pill {
@@ -294,6 +324,13 @@ body {
   margin-top: 6px;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+
+.bar-legend-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 8px;
 }
 
 .grid-2 {
@@ -503,7 +540,8 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-#stat-media-wrap {
+#stat-media-wrap,
+#stat-subagents-wrap {
   cursor: help;
   text-decoration: underline dotted color-mix(in srgb, var(--cm-fg-muted) 60%, transparent);
   text-underline-offset: 2px;
@@ -624,9 +662,38 @@ body {
 }
 
 .bar-col:hover,
-.bar-col:focus-visible {
-  background: color-mix(in srgb, var(--cm-fg) 9%, transparent);
+.bar-col:focus-visible,
+.bar-col.bar-linked {
+  background: color-mix(in srgb, var(--cm-primary) 14%, transparent);
   outline: none;
+}
+
+.bar-markers {
+  position: absolute;
+  top: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.bar-marker {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--cm-card);
+}
+
+.compacted-dot {
+  background: var(--cm-cached);
+}
+
+.switch-dot {
+  background: var(--cm-warn);
 }
 
 .bar-stack {
@@ -648,6 +715,32 @@ body {
   width: 100%;
 }
 
+.steps-head-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.link-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 1px 4px;
+  border-radius: 4px;
+  font-family: var(--cm-font);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--cm-primary);
+  cursor: pointer;
+}
+
+.link-btn:hover,
+.link-btn:focus-visible {
+  text-decoration: underline;
+  outline: none;
+}
+
 .steps-list {
   display: flex;
   flex-direction: column;
@@ -664,7 +757,14 @@ body {
   gap: 4px;
   padding: 7px 9px;
   border-radius: 7px;
+  border: 1px solid transparent;
   background: color-mix(in srgb, var(--cm-fg) 3.5%, transparent);
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.step-row.step-highlight {
+  border-color: color-mix(in srgb, var(--cm-primary) 55%, transparent);
+  background: color-mix(in srgb, var(--cm-primary) 10%, transparent);
 }
 
 .step-head {
@@ -700,6 +800,21 @@ body {
   font-family: var(--cm-mono);
   font-size: 10.5px;
   color: var(--cm-fg-muted);
+}
+
+.step-delta.delta-warn {
+  color: var(--cm-warn-text);
+  font-weight: 600;
+}
+
+.step-delta.delta-danger {
+  color: var(--cm-danger-text);
+  font-weight: 600;
+}
+
+.step-delta.delta-compact {
+  color: var(--cm-cached-text);
+  font-weight: 600;
 }
 
 .step-metrics {
@@ -749,6 +864,21 @@ body {
   color: var(--cm-cached-text);
   font-family: var(--cm-font);
   font-weight: 600;
+}
+
+.sig-chip.switch {
+  background: color-mix(in srgb, var(--cm-warn) 15%, transparent);
+  color: var(--cm-warn-text);
+  font-family: var(--cm-font);
+  font-weight: 500;
+}
+
+.sig-chip.payload {
+  background: color-mix(in srgb, var(--cm-fresh) 13%, transparent);
+  color: var(--cm-fresh-text);
+  font-family: var(--cm-font);
+  font-weight: 500;
+  cursor: help;
 }
 
 .hit-badge {
@@ -804,12 +934,34 @@ body {
   color: var(--cm-fg-muted);
 }
 
+.cm-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 2px 2px 0;
+}
+
+.cm-footer a {
+  color: var(--cm-fg-muted);
+  text-decoration: none;
+}
+
+.cm-footer a:hover,
+.cm-footer a:focus-visible {
+  color: var(--cm-fg);
+  text-decoration: underline;
+  outline: none;
+}
+
 /* Shared rich floating tooltip */
 .cm-tooltip {
   position: fixed;
   z-index: 200;
   pointer-events: none;
   max-width: min(260px, calc(100vw - 16px));
+  overflow: hidden;
   background: var(--cm-card);
   color: var(--cm-fg);
   border: 1px solid var(--cm-border);
@@ -846,6 +998,9 @@ body {
   gap: 5px;
   color: var(--cm-fg-muted);
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tt-v {
@@ -853,6 +1008,7 @@ body {
   font-weight: 600;
   text-align: right;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tt-note {
