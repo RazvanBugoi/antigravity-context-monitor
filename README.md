@@ -61,6 +61,44 @@ If you only want Context Monitor active in a single repository, clone or unzip i
 <your-repo>/.agents/plugins/context-monitor/
 ```
 
+## Updating
+
+### If you installed with Git
+
+Pull the latest changes directly inside the plugin folder:
+
+- **macOS / Linux:**
+  ```bash
+  git -C ~/.gemini/config/plugins/context-monitor pull
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  git -C "$env:USERPROFILE\.gemini\config\plugins\context-monitor" pull
+  ```
+
+*(For a project-only install, run `git -C <your-repo>/.agents/plugins/context-monitor pull` instead.)*
+
+### If you installed from the ZIP
+
+1. Download the latest `context-monitor.zip` from the [latest release](https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest).
+2. Unzip it into your plugins folder, overwriting the existing `context-monitor` directory:
+   - **macOS / Linux:**
+     ```bash
+     unzip -o context-monitor.zip -d ~/.gemini/config/plugins/
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     Expand-Archive -Force -Path .\context-monitor.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins\"
+     ```
+
+*(For a project-only install, extract to `<your-repo>/.agents/plugins/` instead.)*
+
+### Applying the update
+
+- If Antigravity is already open, **reload or restart Antigravity** (or toggle **Context Monitor** off and back on in **Customizations / Plugins**) so the sidecar restarts with the updated files.
+- Your enabled/disabled preference is stored in `~/.gemini/config/config.json`, so updating preserves your setting.
+- Confirm the installed version at any time with `agy plugin list`.
+
 ## Activation & Verification
 
 1. Antigravity discovers plugins in `~/.gemini/config/plugins/` automatically. If Antigravity is already open, reload or restart it if the **Context** tab doesn't appear in the side pane right away.
