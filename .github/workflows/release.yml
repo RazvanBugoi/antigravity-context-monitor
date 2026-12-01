@@ -21,7 +21,7 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Syntax check JS/MJS files
-        run: node --check sidecars/monitor/main.mjs sidecars/monitor/parser.mjs sidecars/monitor/app.js
+        run: node --check sidecars/monitor/main.mjs sidecars/monitor/service.mjs sidecars/monitor/parser.mjs sidecars/monitor/app.js
 
       - name: Run zero-dependency unit tests
         run: node --test sidecars/monitor/test/*.test.mjs
@@ -72,6 +72,7 @@ jobs:
              sidecars/monitor/main.mjs \
              sidecars/monitor/package.json \
              sidecars/monitor/parser.mjs \
+             sidecars/monitor/service.mjs \
              sidecars/monitor/sidecar.json \
              sidecars/monitor/styles.css \
              "$PKG/sidecars/monitor/"

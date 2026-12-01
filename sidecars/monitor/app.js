@@ -278,7 +278,16 @@
       extra += `<div class="tt-note">Incoming before step: ${esc(parts.join(' · '))}</div>`;
     }
     if (s.heavyReturns?.length > 0) {
-      const list = s.heavyReturns.map((p) => `${p.tool} (${fmtBytes(p.bytes)})`).join(', ');
+      const sep = s.heavyReturns.some((p) => p.ambiguous) ? '; ' : ', ';
+      const list = s.heavyReturns
+        .map((p) => {
+          const base = `${p.tool} (${fmtBytes(p.bytes)})`;
+          if (p.ambiguous && Array.isArray(p.candidates) && p.candidates.length > 0) {
+            return `${base}: ${p.candidates.join(', ')}`;
+          }
+          return base;
+        })
+        .join(sep);
       extra += `<div class="tt-note">Top payloads: ${esc(list)}</div>`;
     }
     return `<div class="tt-head"><span>Step #${s.turnNum}${compactNote}</span><span class="muted">${esc(clock)}</span></div>
@@ -309,7 +318,13 @@
   function buildPayloadTooltip(s) {
     if (!s?.heavyReturns?.length) return '';
     const rows = s.heavyReturns
-      .map((p) => `<div class="tt-row"><span class="tt-k">${esc(p.tool)}</span><span class="tt-v">${fmtBytes(p.bytes)}</span></div>`)
+      .map((p) => {
+        let html = `<div class="tt-row"><span class="tt-k">${esc(p.tool)}</span><span class="tt-v">${fmtBytes(p.bytes)}</span></div>`;
+        if (p.ambiguous && Array.isArray(p.candidates) && p.candidates.length > 0) {
+          html += `<div class="tt-note" style="border:0;margin-top:1px;padding-top:0">Candidate actions: ${esc(p.candidates.join(', '))}</div>`;
+        }
+        return html;
+      })
       .join('');
     return `<div class="tt-head"><span>Step #${s.turnNum} Heavy Payloads</span><span>${fmtBytes(s.incomingBytes)}</span></div>
       ${rows}
@@ -340,11 +355,14 @@
     const more = sub.items.length > items.length
       ? `<div class="tt-note">+${sub.items.length - items.length} more subagent${sub.items.length - items.length === 1 ? '' : 's'}</div>`
       : '';
-    return `<div class="tt-head"><span>Subagents (${sub.count})</span><span>${fmtTokens(sub.totalInput)} in</span></div>
+    const truncNote = sub.truncated
+      ? `<div class="tt-note">Stopped at ${sub.count} helper cap to keep polling fast.</div>`
+      : '';
+    return `<div class="tt-head"><span>Subagents (${sub.count}${sub.truncated ? '+' : ''})</span><span>${fmtTokens(sub.totalInput)} in</span></div>
       <div class="tt-row"><span class="tt-k">Combined cache hit</span><span class="tt-v">${sub.cacheHitPct.toFixed(1)}%</span></div>
       <div class="tt-row"><span class="tt-k">Steps / Output</span><span class="tt-v">${sub.steps} / ${fmtTokens(sub.output)}</span></div>
       <div class="tt-note" style="margin-bottom:3px">Child transcripts in this session:</div>
-      ${listHtml}${more}`;
+      ${listHtml}${more}${truncNote}`;
   }
 
   function buildTooltipHtml(target) {
@@ -749,22 +767,38 @@
       convBtn.textContent = convId ? convId.slice(0, 8) : '';
     }
 
+    const emptyCard = $('empty-state');
+    const emptyIcon = emptyCard?.querySelector('.empty-icon');
+
     if (!snap.hasData) {
-      $('model-badge').textContent = 'Idle';
       $('dashboard').classList.add('hidden');
-      $('empty-state').classList.remove('hidden');
+      emptyCard.classList.remove('hidden');
       hideTooltip();
-      if (snap.reason === 'no_conversation') {
+      if (snap.reason === 'unreadable') {
+        emptyCard.classList.add('is-error');
+        $('model-badge').textContent = 'Read error';
+        if (emptyIcon) emptyIcon.textContent = '⚠';
+        $('empty-heading').textContent = 'Could not read conversation log';
+        const codeHint = snap.errorCode ? ` (${snap.errorCode})` : '';
+        $('empty-sub').textContent = `The conversation transcript exists on disk, but Context Monitor cannot read it${codeHint}. Check file permissions and readings will resume automatically once it is readable.`;
+      } else if (snap.reason === 'no_conversation') {
+        emptyCard.classList.remove('is-error');
+        $('model-badge').textContent = 'Idle';
+        if (emptyIcon) emptyIcon.textContent = '◎';
         $('empty-heading').textContent = 'No conversation selected';
         $('empty-sub').textContent = 'Open any conversation and this panel will automatically track its live context and cache hit rate.';
       } else {
+        emptyCard.classList.remove('is-error');
+        $('model-badge').textContent = 'Idle';
+        if (emptyIcon) emptyIcon.textContent = '◎';
         $('empty-heading').textContent = 'Waiting for first turn';
         $('empty-sub').textContent = 'Context size and prompt-cache hits will appear here automatically as soon as the model responds in this conversation.';
       }
       return;
     }
 
-    $('empty-state').classList.add('hidden');
+    emptyCard.classList.remove('is-error');
+    emptyCard.classList.add('hidden');
     $('dashboard').classList.remove('hidden');
 
     $('model-badge').textContent = snap.modelLabel || snap.model || 'Model';
@@ -854,7 +888,7 @@
     const subWrap = $('stat-subagents-wrap');
     if (snap.subagents?.count > 0) {
       subWrap.classList.remove('hidden');
-      $('stat-subagents').textContent = `${snap.subagents.count} (${fmtTokens(snap.subagents.totalInput)})`;
+      $('stat-subagents').textContent = `${snap.subagents.count}${snap.subagents.truncated ? '+' : ''} (${fmtTokens(snap.subagents.totalInput)})`;
     } else {
       subWrap.classList.add('hidden');
     }

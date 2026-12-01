@@ -1,19 +1,58 @@
 /**
  * Pure transcript parser, model metadata inference, incremental byte-offset
- * reader, and subagent aggregator for Context Monitor.
+ * reader, and subagent/worker aggregator for Context Monitor.
  *
  * Intentionally imports only Node.js built-ins (no sidecar_sdk) so it can be
  * tested directly with `node --test` in any Node 18+ environment.
  */
-import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import {
+  accessSync,
+  closeSync,
+  constants,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+} from 'node:fs';
+import { basename, join } from 'node:path';
 
 const MAX_CACHE_ENTRIES = 128;
 const MAX_RECENT_STEPS = 60;
-const MAX_SUBAGENTS = 24;
-const SUBAGENT_AGG_LIMIT = 20;
+const MAX_SUBAGENT_REFS = 256;
+const DEFAULT_MAX_HELPERS = 64;
 const MIN_HEAVY_PAYLOAD_BYTES = 1024;
-const SUBAGENT_CREATED_RE =
-  /Created the following subagent:\s*\{[\s\S]*?"conversationId"\s*:\s*"([0-9a-f-]{8,})"/i;
+
+const HELPER_ID_RE = /^[0-9a-f-]{8,}$/i;
+const LEADING_TS_RE = /^(?:(?:Created At|Completed At):[^\r\n]*(?:\r?\n|$))+/i;
+const TRUNCATION_RE = /^The tool['’]?s output was truncated\b/i;
+const PREVIEW_HEADER_RE = /(?:^|\r?\n)Here is a preview[^\r\n]*:\s*(?:\r?\n|$)/i;
+
+const SUBAGENT_CREATED_PREFIX_RE = /^Created the following subagent:\s*/i;
+const MANAGE_SUBAGENTS_PREFIX_RE = /^You have \d+ active subagent\(s\):\s*/i;
+const SWARM_HEADER_RE =
+  /^(?:(?:Swarm|Team|Worker)\b[^\r\n]*:|(?:Added|Created|Spawned|Active|Current)\s+(?:the\s+following\s+)?(?:\d+\s+)?(?:swarm|team|worker)s?\b)/i;
+const SWARM_TOOL_NAME_RE = /swarm|team|worker/i;
+const READ_OR_CMD_PREFIX_RE = /^(?:Showing lines \d+-\d+ of \d+|Command exited with code |Command output:)/;
+
+const TOOL_SIGNATURES = [
+  [/^Showing lines \d+-\d+ of \d+/, 'read_file'],
+  [/^(?:Command exited with code |Command output:)/, 'run_command'],
+  [/^The search for "[^\r\n]*" returned the following summary:/, 'search_web'],
+  [/^Created the following subagent:/, 'invoke_subagent'],
+  [/^You have \d+ active subagent\(s\):/, 'manage_subagents'],
+  [/^\[Browser Step \d+\]/, 'webview_browser'],
+  [/^Made \d+ replacement/, 'edit_file'],
+  [/^(?:Created|Updated|Overwrote|Appended to) file\./, 'write_file'],
+  [/^Message sent to "/, 'send_message'],
+  [/^Task:\s*\S+\r?\nStatus:\s/, 'manage_task'],
+];
+
+const NON_SWARM_TOOLS = new Set(TOOL_SIGNATURES.map(([, tool]) => tool));
+
+const HELPER_SCAN_DIRS = ['subagents', 'swarm', 'workers', 'team'];
+const HELPER_SCAN_FILES = ['swarm.json', 'roster.json', 'workers.json', 'team.json'];
+const ROSTER_ARRAY_KEYS = new Set(['workers', 'roster', 'team', 'members', 'subagents', 'agents']);
 
 /**
  * Infer model family and context window from a model identifier string.
@@ -88,6 +127,245 @@ function unquoteArg(val) {
   return s;
 }
 
+function parseToolArgs(args) {
+  if (!args) return {};
+  if (typeof args === 'object') return args;
+  if (typeof args === 'string') {
+    try {
+      const parsed = JSON.parse(args);
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+function stripToolReturnHeader(content) {
+  let body = typeof content === 'string' ? content : '';
+  body = body.replace(LEADING_TS_RE, '').replace(/^(?:\r?\n)+/, '');
+  if (TRUNCATION_RE.test(body)) {
+    const previewMatch = body.match(PREVIEW_HEADER_RE);
+    if (previewMatch) {
+      body = body.slice(previewMatch.index + previewMatch[0].length);
+      body = body.replace(LEADING_TS_RE, '').replace(/^(?:\r?\n)+/, '');
+    }
+  }
+  return body;
+}
+
+function matchToolSignature(strippedBody, uniqueTools) {
+  if (!strippedBody) return null;
+  for (const [re, toolName] of TOOL_SIGNATURES) {
+    if (re.test(strippedBody)) {
+      return uniqueTools.includes(toolName) ? toolName : null;
+    }
+  }
+  return null;
+}
+
+function extractBalancedJsonValues(text) {
+  const values = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch !== '{' && ch !== '[') {
+      i += 1;
+      continue;
+    }
+    const stack = [ch === '{' ? '}' : ']'];
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = i + 1; j < text.length; j += 1) {
+      const c = text[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c === '\\') {
+          escaped = true;
+        } else if (c === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+      } else if (c === '{') {
+        stack.push('}');
+      } else if (c === '[') {
+        stack.push(']');
+      } else if (c === '}' || c === ']') {
+        if (stack[stack.length - 1] === c) {
+          stack.pop();
+          if (stack.length === 0) {
+            end = j;
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+    }
+    if (end !== -1) {
+      try {
+        values.push(JSON.parse(text.slice(i, end + 1)));
+        i = end + 1;
+        continue;
+      } catch {
+        // Continue scanning after opening bracket if slice was not valid JSON.
+      }
+    }
+    i += 1;
+  }
+  return values;
+}
+
+function pickHelperId(obj, allowBareId = false) {
+  if (!obj || typeof obj !== 'object') return '';
+  const candidates = [
+    obj.workerConversationId,
+    obj.worker_conversation_id,
+    obj.conversationId,
+    obj.conversation_id,
+  ];
+  if (allowBareId) candidates.push(obj.id);
+  for (const raw of candidates) {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (HELPER_ID_RE.test(trimmed)) return trimmed;
+    }
+  }
+  return '';
+}
+
+function pickHelperRole(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  const candidates = [
+    obj.role,
+    obj.subagentDescriptor?.role,
+    obj.descriptor?.role,
+    obj.name,
+    obj.workerName,
+    obj.worker_name,
+    obj.subagentDescriptor?.typeName,
+    obj.descriptor?.typeName,
+    obj.typeName,
+    obj.type,
+  ];
+  for (const raw of candidates) {
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed) return trimmed;
+    }
+  }
+  return '';
+}
+
+function upsertHelperEntry(targetMap, id, role = '', maxEntries = MAX_SUBAGENT_REFS) {
+  const cleanId = typeof id === 'string' ? id.trim() : '';
+  if (!cleanId || !HELPER_ID_RE.test(cleanId)) return;
+  const cleanRole = typeof role === 'string' ? role.trim() : '';
+  const existing = targetMap.get(cleanId);
+  if (existing) {
+    if (!existing.role && cleanRole) existing.role = cleanRole;
+    return;
+  }
+  if (targetMap.size < maxEntries) {
+    targetMap.set(cleanId, { id: cleanId, role: cleanRole });
+  }
+}
+
+function collectHelpersFromValue(value, targetMap, allowBareId = false, maxEntries = MAX_SUBAGENT_REFS) {
+  if (!value || typeof value !== 'object') return;
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectHelpersFromValue(item, targetMap, allowBareId, maxEntries);
+    }
+    return;
+  }
+  const id = pickHelperId(value, allowBareId);
+  if (id) {
+    upsertHelperEntry(targetMap, id, pickHelperRole(value), maxEntries);
+  }
+  for (const [k, v] of Object.entries(value)) {
+    if (v && typeof v === 'object') {
+      collectHelpersFromValue(v, targetMap, ROSTER_ARRAY_KEYS.has(k), maxEntries);
+    }
+  }
+}
+
+function extractHelpersFromTextFallback(text, targetMap, maxEntries = MAX_SUBAGENT_REFS) {
+  const idRe = /"(?:workerConversationId|worker_conversation_id|conversationId|conversation_id)"\s*:\s*"([0-9a-f-]{8,})"/gi;
+  let match;
+  while ((match = idRe.exec(text)) !== null) {
+    const id = match[1];
+    const windowStart = Math.max(0, text.lastIndexOf('{', match.index));
+    const nextBrace = text.indexOf('}', match.index);
+    const windowEnd = nextBrace !== -1 ? nextBrace + 1 : Math.min(text.length, match.index + 300);
+    const slice = text.slice(windowStart, windowEnd);
+    const roleMatch = slice.match(/"(?:role|name|workerName|worker_name)"\s*:\s*"([^"]+)"/i);
+    upsertHelperEntry(targetMap, id, roleMatch ? roleMatch[1] : '', maxEntries);
+  }
+}
+
+function extractHelpersFromReturn(state, strippedBody, explicitTool, signatureTool) {
+  if (!strippedBody) return;
+
+  // (1) invoke_subagent: ^Created the following subagent: { ... }
+  if (SUBAGENT_CREATED_PREFIX_RE.test(strippedBody)) {
+    const after = strippedBody.replace(SUBAGENT_CREATED_PREFIX_RE, '');
+    const values = extractBalancedJsonValues(after);
+    const argRole = state.lastSubagentRoles.shift() || '';
+    if (values.length > 0 && values[0] && typeof values[0] === 'object') {
+      const id = pickHelperId(values[0], false);
+      const role = pickHelperRole(values[0]) || argRole;
+      if (id) upsertHelperEntry(state.subagentMap, id, role);
+    } else {
+      const idMatch = after.match(/"conversationId"\s*:\s*"([0-9a-f-]{8,})"/i);
+      if (idMatch?.[1]) {
+        upsertHelperEntry(state.subagentMap, idMatch[1], argRole);
+      }
+    }
+    return;
+  }
+
+  // (2) manage_subagents: ^You have N active subagent(s): [ ... ]
+  if (MANAGE_SUBAGENTS_PREFIX_RE.test(strippedBody)) {
+    const after = strippedBody.replace(MANAGE_SUBAGENTS_PREFIX_RE, '');
+    const values = extractBalancedJsonValues(after);
+    if (values.length > 0) {
+      for (const val of values) {
+        collectHelpersFromValue(val, state.subagentMap, false);
+      }
+    } else {
+      extractHelpersFromTextFallback(after, state.subagentMap);
+    }
+    return;
+  }
+
+  // (3) swarm / team worker returns (guarded against read_file / run_command / other tool outputs)
+  if (READ_OR_CMD_PREFIX_RE.test(strippedBody)) return;
+  if (signatureTool && NON_SWARM_TOOLS.has(signatureTool)) return;
+
+  const hasSwarmTool =
+    (explicitTool && SWARM_TOOL_NAME_RE.test(explicitTool)) ||
+    state.lastStepToolNames.some((name) => SWARM_TOOL_NAME_RE.test(name));
+  const hasSwarmHeader = SWARM_HEADER_RE.test(strippedBody);
+  if (!hasSwarmTool && !hasSwarmHeader) return;
+
+  const beforeSize = state.subagentMap.size;
+  const values = extractBalancedJsonValues(strippedBody);
+  if (values.length > 0) {
+    for (const val of values) {
+      collectHelpersFromValue(val, state.subagentMap, false);
+    }
+  }
+  if (state.subagentMap.size === beforeSize) {
+    extractHelpersFromTextFallback(strippedBody, state.subagentMap);
+  }
+}
+
 function createParserState() {
   return {
     steps: [],
@@ -121,6 +399,82 @@ function collectMedia(state, media) {
   }
 }
 
+function resolvePayloadTool(state, obj, strippedBody) {
+  const explicitTool =
+    typeof obj.tool_name === 'string'
+      ? obj.tool_name.trim()
+      : typeof obj.tool === 'string'
+        ? obj.tool.trim()
+        : typeof obj.tool?.name === 'string'
+          ? obj.tool.name.trim()
+          : '';
+
+  const uniqueTools = [...new Set(state.lastStepToolNames)];
+  const signatureTool =
+    uniqueTools.length >= 2 ? matchToolSignature(strippedBody, uniqueTools) : null;
+
+  let tool = null;
+  let ambiguous = false;
+  let parallelCount = 0;
+  let candidates;
+  if (explicitTool) {
+    tool = explicitTool;
+  } else if (uniqueTools.length === 1) {
+    tool = uniqueTools[0];
+  } else if (uniqueTools.length >= 2) {
+    if (signatureTool) {
+      tool = signatureTool;
+    } else {
+      ambiguous = true;
+      parallelCount = state.lastStepToolNames.length || uniqueTools.length;
+      candidates = uniqueTools.slice(0, 12);
+    }
+  } else {
+    tool = 'tool_return';
+  }
+
+  return { tool, ambiguous, parallelCount, candidates, explicitTool, signatureTool };
+}
+
+function buildHeavyReturns(state) {
+  const exact = [];
+  let unmatchedBytes = 0;
+  let parallelCount = 0;
+  let candidates = [];
+
+  for (const p of state.pendingPayloads) {
+    if (p.bytes < MIN_HEAVY_PAYLOAD_BYTES) continue;
+    if (p.ambiguous) {
+      unmatchedBytes += p.bytes;
+      if (p.parallelCount && p.parallelCount > parallelCount) {
+        parallelCount = p.parallelCount;
+      }
+      if (Array.isArray(p.candidates)) {
+        for (const c of p.candidates) {
+          if (!candidates.includes(c)) candidates.push(c);
+        }
+      }
+    } else if (p.tool) {
+      exact.push({ tool: p.tool, bytes: p.bytes });
+    }
+  }
+
+  if (unmatchedBytes > 0) {
+    const uniqueFallback = [...new Set(state.lastStepToolNames)];
+    if (candidates.length === 0) candidates = uniqueFallback;
+    if (!parallelCount) parallelCount = state.lastStepToolNames.length || candidates.length;
+    exact.push({
+      tool: `From ${parallelCount} parallel actions`,
+      bytes: unmatchedBytes,
+      ambiguous: true,
+      parallelCount,
+      candidates: candidates.slice(0, 12),
+    });
+  }
+
+  return exact.sort((a, b) => b.bytes - a.bytes).slice(0, 3);
+}
+
 function processLine(state, line) {
   const trimmed = line.trim();
   if (!trimmed || trimmed[0] !== '{') return;
@@ -143,20 +497,21 @@ function processLine(state, line) {
     if (obj.source === 'MODEL' || obj.source === 'TOOL') {
       state.pendingToolReturns += 1;
       const contentStr = typeof obj.content === 'string' ? obj.content : '';
+      const strippedBody = stripToolReturnHeader(contentStr);
       const bytes = contentStr ? Buffer.byteLength(contentStr, 'utf8') : 0;
-      const toolName = state.lastStepToolNames[state.pendingToolReturns - 1] || 'tool_return';
+      const { tool, ambiguous, parallelCount, candidates, explicitTool, signatureTool } =
+        resolvePayloadTool(state, obj, strippedBody);
+
       if (bytes > 0) {
-        state.pendingPayloads.push({ tool: toolName, bytes });
+        state.pendingPayloads.push(
+          ambiguous
+            ? { tool, bytes, ambiguous, parallelCount, candidates }
+            : { tool, bytes, ambiguous }
+        );
       }
-      if (contentStr && contentStr.includes('Created the following subagent:')) {
-        const match = contentStr.match(SUBAGENT_CREATED_RE);
-        if (match && match[1]) {
-          const subId = match[1];
-          const role = state.lastSubagentRoles.shift() || '';
-          if (!state.subagentMap.has(subId) && state.subagentMap.size < MAX_SUBAGENTS) {
-            state.subagentMap.set(subId, { id: subId, role });
-          }
-        }
+
+      if (strippedBody) {
+        extractHelpersFromReturn(state, strippedBody, explicitTool, signatureTool);
       }
     }
     collectMedia(state, obj.media);
@@ -168,7 +523,7 @@ function processLine(state, line) {
     typeof obj.cache_read_tokens === 'number' ||
     typeof obj.output_tokens === 'number';
 
-  if (obj.type === 'PLANNER_RESPONSE' || hasTokens) {
+  if (obj.type === 'PLANNER_RESPONSE' || (!obj.type && obj.source !== 'SYSTEM' && hasTokens)) {
     const fresh = Number(obj.input_tokens) || 0;
     const cachedTok = Number(obj.cache_read_tokens) || 0;
     const outTok = Number(obj.output_tokens) || 0;
@@ -188,16 +543,16 @@ function processLine(state, line) {
 
     const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
     const tools = toolCalls.map((t) => t?.name).filter(Boolean);
+    const incomingBytes = state.pendingPayloads.reduce((sum, p) => sum + p.bytes, 0);
+    const heavyReturns = buildHeavyReturns(state);
+
     state.lastStepToolNames = tools;
     state.lastSubagentRoles = toolCalls
       .filter((t) => t?.name === 'invoke_subagent')
-      .map((t) => unquoteArg(t?.args?.Role || t?.args?.TypeName || ''));
-
-    const incomingBytes = state.pendingPayloads.reduce((sum, p) => sum + p.bytes, 0);
-    const heavyReturns = state.pendingPayloads
-      .filter((p) => p.bytes >= MIN_HEAVY_PAYLOAD_BYTES)
-      .sort((a, b) => b.bytes - a.bytes)
-      .slice(0, 3);
+      .map((t) => {
+        const args = parseToolArgs(t?.args);
+        return unquoteArg(args.Role || args.role || args.TypeName || args.typeName || '');
+      });
 
     const stepToolReturns = state.pendingToolReturns;
     const stepMediaCount = state.pendingMediaCount;
@@ -364,21 +719,53 @@ function consumeBufferLines(state, combinedBuf) {
   return Buffer.from(tailBuf);
 }
 
+function makeUnreadableSnapshot(errorCode, errorMessage) {
+  return {
+    hasData: false,
+    unreadable: true,
+    errorCode: errorCode || 'EIO',
+    errorMessage: errorMessage || 'Unable to read transcript file',
+  };
+}
+
+function isMissingFsError(err) {
+  return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
+}
+
 /**
  * Incrementally parse a transcript JSONL file using byte offsets and an LRU cache.
- * Falls back to full parse when the file is new, truncated, or replaced (inode change).
+ * Distinguishes missing files (null) from unreadable files ({ hasData: false, unreadable: true }).
  *
  * @param {string} filePath
  * @param {Map<string, object>} [cacheMap]
  * @returns {object|null}
  */
 export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
+  if (!filePath) return null;
+
   let st;
   try {
     st = statSync(filePath);
-  } catch {
+  } catch (err) {
     cacheMap.delete(filePath);
-    return null;
+    if (isMissingFsError(err)) return null;
+    return makeUnreadableSnapshot(err?.code, err?.message);
+  }
+
+  if (!st.isFile()) {
+    cacheMap.delete(filePath);
+    const isDir = st.isDirectory();
+    return makeUnreadableSnapshot(
+      isDir ? 'EISDIR' : 'EINVAL',
+      isDir ? 'Transcript path is a directory' : 'Transcript path is not a regular file'
+    );
+  }
+
+  try {
+    accessSync(filePath, constants.R_OK);
+  } catch (err) {
+    cacheMap.delete(filePath);
+    return makeUnreadableSnapshot(err?.code || 'EACCES', err?.message);
   }
 
   const sig = `${st.mtimeMs}:${st.size}:${st.ino}`;
@@ -415,8 +802,10 @@ export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
   let chunk;
   try {
     chunk = readBytesRange(filePath, entry.offset, st.size);
-  } catch {
-    return null;
+  } catch (err) {
+    cacheMap.delete(filePath);
+    if (isMissingFsError(err)) return null;
+    return makeUnreadableSnapshot(err?.code, err?.message);
   }
 
   const combined = entry.carry.length > 0 ? Buffer.concat([entry.carry, chunk]) : chunk;
@@ -436,26 +825,130 @@ export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
   return { sig, ...entry.snapshot };
 }
 
+function readHelperJsonFile(filePath, helperMap, allowFilenameId) {
+  let raw;
+  try {
+    raw = readFileSync(filePath, 'utf8');
+  } catch {
+    return;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  const before = helperMap.size;
+  collectHelpersFromValue(parsed, helperMap, false);
+  if (allowFilenameId && helperMap.size === before && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const stem = basename(filePath, '.json');
+    if (HELPER_ID_RE.test(stem)) {
+      upsertHelperEntry(helperMap, stem, pickHelperRole(parsed));
+    }
+  }
+}
+
 /**
- * Parse and aggregate any subagent transcripts discovered in the parent transcript.
+ * Discover helper/worker records persisted under `<convDir>/.system_generated/`.
+ * Strictly read-only; silently skips missing, unreadable, or malformed files.
  *
- * @param {Array<{id: string, role: string}>} subagentEntries
+ * @param {string} convDir
+ * @returns {Array<{id: string, role: string}>}
+ */
+export function discoverDiskHelpers(convDir) {
+  if (!convDir) return [];
+  const sysDir = join(convDir, '.system_generated');
+  const helperMap = new Map();
+
+  for (const sub of HELPER_SCAN_DIRS) {
+    const dirPath = join(sysDir, sub);
+    let names;
+    try {
+      names = readdirSync(dirPath).filter((n) => n.endsWith('.json')).sort();
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      readHelperJsonFile(join(dirPath, name), helperMap, true);
+    }
+  }
+
+  for (const fileName of HELPER_SCAN_FILES) {
+    readHelperJsonFile(join(sysDir, fileName), helperMap, false);
+  }
+
+  return [...helperMap.values()];
+}
+
+/**
+ * Recursively parse and aggregate reachable subagents and swarm/team workers via bounded BFS.
+ *
+ * @param {Array<{id: string, role?: string}>} subagentEntries
  * @param {string} parentConvId
  * @param {(convId: string) => string|null} findTranscriptPath
  * @param {Map<string, object>} [cacheMap]
+ * @param {{ maxHelpers?: number, discoverHelpers?: (convId: string, transcriptPath: string|null) => Array<{id: string, role?: string}>, parentTranscriptPath?: string|null }} [options]
  * @returns {{ sigPart: string, summary: object|null }}
  */
 export function aggregateSubagents(
   subagentEntries,
   parentConvId,
   findTranscriptPath,
-  cacheMap = new Map()
+  cacheMap = new Map(),
+  options = {}
 ) {
-  const entries = (subagentEntries || [])
-    .filter((e) => e?.id && e.id !== parentConvId)
-    .slice(0, SUBAGENT_AGG_LIMIT);
+  const maxHelpers =
+    Number.isFinite(Number(options.maxHelpers)) && Number(options.maxHelpers) > 0
+      ? Math.floor(Number(options.maxHelpers))
+      : DEFAULT_MAX_HELPERS;
+  const discoverHelpers =
+    typeof options.discoverHelpers === 'function' ? options.discoverHelpers : null;
 
-  if (entries.length === 0) {
+  const visited = new Set();
+  if (parentConvId) visited.add(parentConvId);
+
+  const queue = [];
+  const queuedNodeById = new Map();
+  let truncated = false;
+
+  const enqueue = (entry) => {
+    const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
+    if (!id || !HELPER_ID_RE.test(id)) return;
+    const role = typeof entry?.role === 'string' ? entry.role.trim() : '';
+
+    if (visited.has(id)) {
+      const existing = queuedNodeById.get(id);
+      if (existing && !existing.role && role) {
+        existing.role = role;
+      }
+      return;
+    }
+
+    if (queue.length >= maxHelpers) {
+      truncated = true;
+      return;
+    }
+
+    visited.add(id);
+    const node = { id, role };
+    queue.push(node);
+    queuedNodeById.set(id, node);
+  };
+
+  for (const entry of subagentEntries || []) {
+    enqueue(entry);
+  }
+
+  if (discoverHelpers && parentConvId) {
+    try {
+      const rootDisk = discoverHelpers(parentConvId, options.parentTranscriptPath ?? null);
+      for (const entry of rootDisk || []) enqueue(entry);
+    } catch {
+      // Ignore unreadable helper discovery errors.
+    }
+  }
+
+  if (queue.length === 0) {
     return { sigPart: '', summary: null };
   }
 
@@ -467,20 +960,34 @@ export function aggregateSubagents(
   const sigParts = [];
   const items = [];
 
-  for (const entry of entries) {
-    const subPath = findTranscriptPath(entry.id);
+  for (let i = 0; i < queue.length; i += 1) {
+    const node = queue[i];
+    const subPath = findTranscriptPath ? findTranscriptPath(node.id) : null;
     const snap = subPath ? parseTranscriptIncremental(subPath, cacheMap) : null;
-    sigParts.push(`${entry.id}:${snap ? snap.sig : 'pending'}`);
 
-    if (snap && snap.hasData) {
+    if (snap?.unreadable) {
+      sigParts.push(`${node.id}:unreadable:${snap.errorCode || 'ERR'}`);
+      items.push({
+        id: node.id,
+        role: node.role,
+        modelLabel: 'Unreadable',
+        unreadable: true,
+        errorCode: snap.errorCode || 'EIO',
+        steps: 0,
+        totalInput: 0,
+        cacheHitPct: 0,
+        output: 0,
+      });
+    } else if (snap && snap.hasData) {
+      sigParts.push(`${node.id}:${snap.sig}`);
       totalInput += snap.totals.totalInput;
       cacheRead += snap.totals.cacheRead;
       freshInput += snap.totals.freshInput;
       output += snap.totals.output;
       steps += snap.modelSteps;
       items.push({
-        id: entry.id,
-        role: entry.role || '',
+        id: node.id,
+        role: node.role,
         modelLabel: snap.modelLabel,
         steps: snap.modelSteps,
         totalInput: snap.totals.totalInput,
@@ -488,9 +995,10 @@ export function aggregateSubagents(
         output: snap.totals.output,
       });
     } else {
+      sigParts.push(`${node.id}:${snap?.sig || 'pending'}`);
       items.push({
-        id: entry.id,
-        role: entry.role || '',
+        id: node.id,
+        role: node.role,
         modelLabel: 'Pending',
         steps: 0,
         totalInput: 0,
@@ -498,20 +1006,41 @@ export function aggregateSubagents(
         output: 0,
       });
     }
+
+    if (snap && Array.isArray(snap.subagentEntries)) {
+      for (const child of snap.subagentEntries) enqueue(child);
+    }
+    if (discoverHelpers) {
+      try {
+        const childDisk = discoverHelpers(node.id, subPath || null);
+        for (const child of childDisk || []) enqueue(child);
+      } catch {
+        // Ignore unreadable helper discovery errors.
+      }
+    }
+  }
+
+  for (const item of items) {
+    const node = queuedNodeById.get(item.id);
+    if (node && node.role && !item.role) {
+      item.role = node.role;
+    }
   }
 
   const cacheHitPct = totalInput > 0 ? Math.round((cacheRead / totalInput) * 1000) / 10 : 0;
+  const sigPart = `${sigParts.join(',')}${truncated ? '|truncated' : ''}`;
 
   return {
-    sigPart: sigParts.join(','),
+    sigPart,
     summary: {
-      count: entries.length,
+      count: items.length,
       totalInput,
       cacheRead,
       freshInput,
       output,
       steps,
       cacheHitPct,
+      truncated,
       items,
     },
   };

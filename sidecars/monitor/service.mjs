@@ -1,0 +1,386 @@
+/**
+ * Zero-dependency backend service layer for Context Monitor.
+ *
+ * Extracted from main.mjs so route handlers, path discovery, ETag caching,
+ * unreadable-log handling, and helper aggregation can be tested directly with
+ * `node --test` without `sidecar_sdk`.
+ */
+import { execFile } from 'node:child_process';
+import { accessSync, constants, readFileSync, readdirSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  aggregateSubagents,
+  discoverDiskHelpers,
+  parseTranscriptIncremental,
+} from './parser.mjs';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+export const ID_RE = /^[0-9a-f-]{8,}$/i;
+export const NO_CACHE = { 'Cache-Control': 'no-store' };
+
+const TITLE_RETRY_MS = 15_000;
+const MAX_TITLE_CACHE = 128;
+
+const STATIC_ROUTES = {
+  '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
+};
+
+/**
+ * Read the plugin version from plugin.json or package.json.
+ * @param {string} [baseDir]
+ * @returns {string}
+ */
+export function readPluginVersion(baseDir = __dirname) {
+  for (const rel of ['../../plugin.json', './package.json']) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(baseDir, rel), 'utf-8'));
+      if (parsed?.version) return String(parsed.version).trim();
+    } catch {
+      // Try next fallback.
+    }
+  }
+  return '1.2.0';
+}
+
+function safeReaddir(p) {
+  try {
+    return readdirSync(p);
+  } catch {
+    return [];
+  }
+}
+
+function isMissingFsError(err) {
+  return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
+}
+
+function hasBrainDir(dir) {
+  try {
+    return statSync(join(dir, 'brain')).isDirectory();
+  } catch (err) {
+    // Keep directories whose brain/ cannot be statted (e.g. EACCES) so locateTranscript surfaces unreadable.
+    return Boolean(err && !isMissingFsError(err));
+  }
+}
+
+/**
+ * Discover Antigravity appData directories containing a `brain/` folder.
+ * Uses statSync instead of existsSync so permission errors are not masked.
+ *
+ * @param {{ executableDataDir?: string, geminiRoot?: string }} [options]
+ * @returns {string[]}
+ */
+export function findAppDataDirs(options = {}) {
+  const dataDir =
+    options.executableDataDir !== undefined
+      ? options.executableDataDir
+      : process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR;
+
+  if (dataDir) {
+    for (let d = dataDir; d !== dirname(d); d = dirname(d)) {
+      if (basename(d) !== 'sidecar_data') continue;
+      const appData = dirname(d);
+      if (hasBrainDir(appData)) return [appData];
+    }
+  }
+
+  const root = options.geminiRoot || join(homedir(), '.gemini');
+  return safeReaddir(root)
+    .sort()
+    .map((name) => join(root, name))
+    .filter((dir) => hasBrainDir(dir));
+}
+
+/**
+ * Locate a conversation's transcript.jsonl across appData directories.
+ * Distinguishes missing files/dirs ('missing') from permission/IO errors ('unreadable').
+ *
+ * @param {string} convId
+ * @param {string[]} [appDataDirs]
+ * @returns {{ status: 'found'|'missing'|'unreadable', path: string|null, convDir: string|null, appData: string|null, errorCode?: string, errorMessage?: string }}
+ */
+export function locateTranscript(convId, appDataDirs = findAppDataDirs()) {
+  const cleanId = String(convId || '').trim();
+  if (!cleanId || !ID_RE.test(cleanId)) {
+    return { status: 'missing', path: null, convDir: null, appData: null };
+  }
+
+  let firstUnreadable = null;
+
+  for (const appData of appDataDirs || []) {
+    const convDir = join(appData, 'brain', cleanId);
+    const logsDir = join(convDir, '.system_generated', 'logs');
+    const transcriptPath = join(logsDir, 'transcript.jsonl');
+
+    try {
+      statSync(transcriptPath);
+      return { status: 'found', path: transcriptPath, convDir, appData };
+    } catch (err) {
+      if (isMissingFsError(err)) {
+        try {
+          const logsSt = statSync(logsDir);
+          if (logsSt.isDirectory()) {
+            accessSync(logsDir, constants.R_OK | constants.X_OK);
+          }
+        } catch (dirErr) {
+          if (dirErr?.code && !isMissingFsError(dirErr) && !firstUnreadable) {
+            firstUnreadable = {
+              status: 'unreadable',
+              path: transcriptPath,
+              convDir,
+              appData,
+              errorCode: dirErr.code,
+              errorMessage: dirErr.message || 'Logs directory is not readable',
+            };
+          }
+        }
+        continue;
+      }
+
+      if (!firstUnreadable) {
+        firstUnreadable = {
+          status: 'unreadable',
+          path: transcriptPath,
+          convDir,
+          appData,
+          errorCode: err?.code || 'EIO',
+          errorMessage: err?.message || 'Unable to inspect transcript path',
+        };
+      }
+    }
+  }
+
+  return firstUnreadable || { status: 'missing', path: null, convDir: null, appData: null };
+}
+
+function createTitleFetcher() {
+  const titleCache = new Map();
+
+  function setTitleEntry(convId, entry) {
+    titleCache.delete(convId);
+    titleCache.set(convId, entry);
+    if (titleCache.size > MAX_TITLE_CACHE) {
+      titleCache.delete(titleCache.keys().next().value);
+    }
+  }
+
+  return function getTitleAsync(convId) {
+    const existing = titleCache.get(convId);
+    if (existing?.value) {
+      setTitleEntry(convId, existing);
+      return existing.value;
+    }
+
+    const now = Date.now();
+    const shouldFetch =
+      !existing || (!existing.inFlight && now - existing.fetchedAt >= TITLE_RETRY_MS);
+
+    if (shouldFetch) {
+      setTitleEntry(convId, { value: '', fetchedAt: existing?.fetchedAt || 0, inFlight: true });
+      const exe = process.env.ANTIGRAVITY_AGENTAPI_EXE;
+      const file = exe || 'agentapi';
+      const args = [...(exe ? ['agentapi'] : []), 'get-conversation-metadata', convId];
+      execFile(file, args, { encoding: 'utf-8', timeout: 4000 }, (err, stdout) => {
+        let title = '';
+        if (!err) {
+          try {
+            const md = JSON.parse(stdout || '{}');
+            const convMeta =
+              md?.response?.conversationMetadata || md?.response?.conversation_metadata || md;
+            title = String(
+              convMeta?.annotations?.title ||
+                convMeta?.state?.summary ||
+                convMeta?.title ||
+                convMeta?.summary ||
+                convMeta?.metadata?.title ||
+                ''
+            ).trim();
+          } catch {
+            title = '';
+          }
+        }
+        setTitleEntry(convId, { value: title, fetchedAt: Date.now(), inFlight: false });
+      });
+    }
+
+    return existing?.value || '';
+  };
+}
+
+/**
+ * Create pure handler functions for the Context Monitor HTTP/sidecar API.
+ *
+ * @param {object} [options]
+ * @returns {{ pluginVersion: string, handlePage: () => object, handleStatic: (route: string) => object|null, handleContext: (data?: object) => object }}
+ */
+export function createMonitorService(options = {}) {
+  const baseDir = options.baseDir || __dirname;
+  const pluginVersion = options.pluginVersion || readPluginVersion(baseDir);
+  const parseCache = options.parseCache || new Map();
+  const maxHelpers = options.maxHelpers;
+  const getTitle =
+    typeof options.getTitle === 'function' ? options.getTitle : createTitleFetcher();
+  const getDefaultConversationId =
+    typeof options.getDefaultConversationId === 'function'
+      ? options.getDefaultConversationId
+      : () => options.defaultConversationId || '';
+
+  const resolveAppDataDirs = () => {
+    if (typeof options.appDataDirs === 'function') return options.appDataDirs();
+    if (Array.isArray(options.appDataDirs)) return options.appDataDirs;
+    return findAppDataDirs({
+      executableDataDir: options.executableDataDir,
+      geminiRoot: options.geminiRoot,
+    });
+  };
+
+  function handlePage() {
+    const html = readFileSync(join(baseDir, 'index.html'), 'utf-8').replaceAll(
+      '{{VERSION}}',
+      encodeURIComponent(pluginVersion)
+    );
+    return {
+      body: html,
+      contentType: 'text/html; charset=utf-8',
+      headers: NO_CACHE,
+    };
+  }
+
+  function handleStatic(route) {
+    if (!route || !Object.hasOwn(STATIC_ROUTES, route)) return null;
+    const [file, contentType] = STATIC_ROUTES[route];
+    return {
+      body: readFileSync(join(baseDir, file), 'utf-8'),
+      contentType,
+      headers: NO_CACHE,
+    };
+  }
+
+  function handleContext(data = {}) {
+    const convId = String(data?.conversationId || getDefaultConversationId() || '').trim();
+    if (!convId || !ID_RE.test(convId)) {
+      return {
+        conversationId: null,
+        pluginVersion,
+        hasData: false,
+        reason: 'no_conversation',
+      };
+    }
+
+    const title = String(getTitle(convId) || '');
+    const dirs = resolveAppDataDirs();
+    const located = locateTranscript(convId, dirs);
+
+    if (located.status === 'unreadable') {
+      return {
+        conversationId: convId,
+        pluginVersion,
+        title,
+        hasData: false,
+        reason: 'unreadable',
+        errorCode: located.errorCode || 'EIO',
+        errorMessage: located.errorMessage || 'Unable to read conversation log',
+      };
+    }
+
+    if (located.status === 'missing' || !located.path) {
+      const etag = `${pluginVersion}|${convId}|empty|${title}`;
+      if (data?.etag && data.etag === etag) return { unchanged: true, etag };
+      return {
+        conversationId: convId,
+        pluginVersion,
+        title,
+        hasData: false,
+        reason: 'waiting_for_transcript',
+        etag,
+      };
+    }
+
+    const snap = parseTranscriptIncremental(located.path, parseCache);
+    if (snap === null) {
+      const etag = `${pluginVersion}|${convId}|empty|${title}`;
+      if (data?.etag && data.etag === etag) return { unchanged: true, etag };
+      return {
+        conversationId: convId,
+        pluginVersion,
+        title,
+        hasData: false,
+        reason: 'waiting_for_transcript',
+        etag,
+      };
+    }
+
+    if (snap.unreadable) {
+      return {
+        conversationId: convId,
+        pluginVersion,
+        title,
+        hasData: false,
+        reason: 'unreadable',
+        errorCode: snap.errorCode || 'EIO',
+        errorMessage: snap.errorMessage || 'Unable to read conversation log',
+      };
+    }
+
+    const findHelperTranscriptPath = (helperId) => {
+      const helperLoc = locateTranscript(helperId, dirs);
+      return helperLoc.status === 'found' || helperLoc.status === 'unreadable'
+        ? helperLoc.path
+        : null;
+    };
+
+    const discoverHelpers = (helperId, transcriptPath) => {
+      const convDirs = [];
+      if (transcriptPath) {
+        convDirs.push(dirname(dirname(dirname(transcriptPath))));
+      }
+      for (const appData of dirs) {
+        const candidate = join(appData, 'brain', helperId);
+        if (!convDirs.includes(candidate)) convDirs.push(candidate);
+      }
+      const found = [];
+      for (const convDir of convDirs) {
+        for (const item of discoverDiskHelpers(convDir)) found.push(item);
+      }
+      return found;
+    };
+
+    const { subagentEntries, ...publicSnap } = snap;
+    const sub = aggregateSubagents(
+      subagentEntries,
+      convId,
+      findHelperTranscriptPath,
+      parseCache,
+      {
+        maxHelpers,
+        discoverHelpers,
+        parentTranscriptPath: located.path,
+      }
+    );
+
+    const etag = `${pluginVersion}|${convId}|${snap.sig}|${title}|${sub.sigPart}`;
+    if (data?.etag && data.etag === etag) {
+      return { unchanged: true, etag };
+    }
+
+    return {
+      conversationId: convId,
+      pluginVersion,
+      title,
+      etag,
+      subagents: sub.summary,
+      ...publicSnap,
+      ...(publicSnap.hasData ? {} : { reason: 'waiting_for_first_turn' }),
+    };
+  }
+
+  return {
+    pluginVersion,
+    handlePage,
+    handleStatic,
+    handleContext,
+  };
+}
