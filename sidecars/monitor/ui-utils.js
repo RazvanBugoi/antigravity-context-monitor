@@ -24,7 +24,8 @@
   }
 
   function niceScaleMax(rawMax) {
-    const v = Math.max(1, Number(rawMax) || 1);
+    const raw = Number(rawMax);
+    const v = Number.isFinite(raw) && raw > 1 ? raw : 1;
     const exp = Math.pow(10, Math.floor(Math.log10(v)));
     const frac = v / exp;
     let nice;

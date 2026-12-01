@@ -1633,7 +1633,319 @@ test('dom-harness event bubbling & drop-focus fidelity and CSS/HTML Phase 2 cont
     assert.equal(pillHeavy.textContent, 'Getting heavy · 240k');
     assert.equal(pillHeavy.style.top, 'auto');
     assert.equal(keyHeavyText.textContent, 'Getting heavy: 240k');
+
+    // 4. Mutated #stat-helpers-wrap (+ suffix toggle), .bar-markers, #chart-axis-x, .step-row, and .step-signals recover in place
+    app.render(makeSnapshot({
+      steps: [
+        makeStep(1, { totalContext: 20_000, compacted: true }),
+        makeStep(2, { totalContext: 40_000, modelSwitched: true, prevModelLabel: 'Old', tools: ['read_file'], toolsCount: 1 }),
+      ],
+      subagents: { count: 1, truncated: true, totalInput: 5_000, output: 100, steps: 1, cacheHitPct: 80, items: [] },
+    }));
+    const helpersWrap = doc.getElementById('stat-helpers-wrap');
+    assert.equal(helpersWrap.textContent, '1+ helpers · 5k');
+    app.render(makeSnapshot({
+      steps: [
+        makeStep(1, { totalContext: 20_000, compacted: true }),
+        makeStep(2, { totalContext: 40_000, modelSwitched: true, prevModelLabel: 'Old', tools: ['read_file'], toolsCount: 1 }),
+      ],
+      subagents: { count: 1, truncated: false, totalInput: 5_000, output: 100, steps: 1, cacheHitPct: 80, items: [] },
+    }));
+    assert.equal(helpersWrap.textContent, '1 helper · 5k');
+
+    const bar1Mut = doc.querySelector('.bar-col[data-turn="1"]');
+    bar1Mut.querySelector('.bar-markers')?.remove();
+    const xAxis = doc.getElementById('chart-axis-x');
+    xAxis.textContent = 'corrupt-axis';
+    const row2 = doc.querySelector('.step-row[data-turn="2"]');
+    row2.querySelector('.step-total').textContent = 'CORRUPT';
+    row2.querySelector('.hit-badge').textContent = '0%';
+    row2.querySelector('.step-signals')?.remove();
+
+    app.render(makeSnapshot({
+      steps: [
+        makeStep(1, { totalContext: 20_000, compacted: true }),
+        makeStep(2, { totalContext: 40_000, modelSwitched: true, prevModelLabel: 'Old', tools: ['read_file'], toolsCount: 1 }),
+      ],
+    }));
+    assert.ok(bar1Mut.querySelector('.bar-markers .compacted-dot'));
+    assert.equal(xAxis.children.length, 2);
+    assert.equal(xAxis.children[0].textContent, 'Reply #1');
+    assert.equal(xAxis.children[1].textContent, 'Reply #2');
+    assert.equal(row2.querySelector('.step-total').textContent, '40k');
+    assert.equal(row2.querySelector('.hit-badge').textContent, '80% reused');
+    assert.ok(row2.querySelector('.step-signals'));
   } finally {
     app.destroy();
+  }
+});
+
+test('remaining Phase 2 interaction edges: focusout relatedTarget, focusin pointer guard, resolved stale switch, and 0x0 resize', async () => {
+  // 1. onFocusOut relatedTarget & onFocusIn pointer-ownership guard
+  const { app, clock, dom } = setupApp();
+  try {
+    const doc = dom.document;
+    const tip = doc.getElementById('cm-tooltip');
+    app.render(makeSnapshot({
+      steps: [
+        makeStep(1, { totalContext: 20_000 }),
+        makeStep(2, { totalContext: 40_000 }),
+      ],
+    }));
+
+    const fastMemBtn = doc.getElementById('fast-memory-trigger');
+    const fastMemLabel = fastMemBtn.querySelector('.plain-label');
+    const ctxLimitBtn = doc.getElementById('ctx-limit');
+    fastMemBtn.focus();
+    assert.equal(tip.classList.contains('hidden'), false);
+
+    // focusout with relatedTarget inside same trigger keeps tooltip open
+    fastMemBtn.dispatchEvent(new dom.DomEvent('focusout', { bubbles: true, relatedTarget: fastMemLabel }));
+    assert.equal(tip.classList.contains('hidden'), false);
+
+    // focusout with relatedTarget outside trigger dismisses tooltip
+    fastMemBtn.dispatchEvent(new dom.DomEvent('focusout', { bubbles: true, relatedTarget: ctxLimitBtn }));
+    assert.equal(tip.classList.contains('hidden'), true);
+
+    // focusin on already-hovered target preserves pointer ownership (pointerout still closes it)
+    const bar2 = doc.querySelector('.bar-col[data-turn="2"]');
+    dispatchPointer(bar2, 'pointerover', { clientX: 52, clientY: 380 });
+    assert.equal(tip.classList.contains('hidden'), false);
+    bar2.dispatchEvent(new dom.DomEvent('focusin', { bubbles: true }));
+    assert.equal(tip.classList.contains('hidden'), false);
+    dispatchPointer(bar2, 'pointerout', { relatedTarget: null });
+    assert.equal(tip.classList.contains('hidden'), true);
+
+    // 0x0 resize hides tooltip & sets wasHidden; restoring size wakes poll()
+    const ctxLimit = doc.getElementById('ctx-limit');
+    ctxLimit.focus();
+    assert.equal(tip.classList.contains('hidden'), false);
+    dom.window.innerWidth = 0;
+    dom.window.innerHeight = 0;
+    dom.window.dispatchEvent(new dom.DomEvent('resize'));
+    clock.flushAnimationFrames();
+    assert.equal(tip.classList.contains('hidden'), true);
+  } finally {
+    app.destroy();
+  }
+
+  // Verify 0x0 resize -> restore wakes poll() on live instance
+  let pollCount = 0;
+  const { app: appResize, clock: clockResize, dom: domResize } = setupApp({
+    autoStart: true,
+    sidecar: { conversationId: 'conv-resize-1111-1111-111111111111' },
+    fetch: async () => {
+      pollCount += 1;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ...makeSnapshot({ conversationId: 'conv-resize-1111-1111-111111111111' }), etag: `r-${pollCount}` };
+        },
+      };
+    },
+  });
+  try {
+    await clockResize.flushMicrotasks();
+    assert.equal(pollCount, 1);
+    domResize.window.innerWidth = 0;
+    domResize.window.innerHeight = 0;
+    domResize.window.dispatchEvent(new domResize.DomEvent('resize'));
+    clockResize.flushAnimationFrames();
+    // Advance past poll timer while hidden at 0x0 -> skips fetch
+    await clockResize.advanceTime(1200);
+    assert.equal(pollCount, 1);
+    // Restore non-zero viewport -> resize wakes poll() immediately
+    domResize.window.innerWidth = 360;
+    domResize.window.innerHeight = 640;
+    domResize.window.dispatchEvent(new domResize.DomEvent('resize'));
+    clockResize.flushAnimationFrames();
+    await clockResize.flushMicrotasks();
+    assert.equal(pollCount, 2);
+  } finally {
+    appResize.destroy();
+  }
+
+  // 2. Resolved mid-flight stale conversation fetch is ignored and new conversation polls immediately
+  let resolveStaleFetch;
+  const fetchedIds = [];
+  const { app: appStale, clock: clockStale, dom: domStale } = setupApp({
+    autoStart: true,
+    sidecar: { conversationId: 'conv-old-1111-1111-111111111111' },
+    fetch: (url) => {
+      fetchedIds.push(url);
+      if (url.includes('conv-old')) {
+        return new Promise((resolve) => { resolveStaleFetch = resolve; });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            ...makeSnapshot({
+              conversationId: 'conv-new-2222-2222-222222222222',
+              title: 'Fresh New Conv',
+            }),
+            etag: 'e-new',
+          };
+        },
+      });
+    },
+  });
+  try {
+    await clockStale.flushMicrotasks();
+    assert.equal(typeof resolveStaleFetch, 'function');
+    domStale.window.sidecar.conversationId = 'conv-new-2222-2222-222222222222';
+    resolveStaleFetch({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ...makeSnapshot({
+            conversationId: 'conv-old-1111-1111-111111111111',
+            title: 'Stale Old Conv',
+          }),
+          etag: 'e-stale',
+        };
+      },
+    });
+    await clockStale.flushMicrotasks(12);
+    assert.equal(domStale.document.getElementById('conv-title').textContent, 'Fresh New Conv');
+    assert.ok(fetchedIds.some((u) => u.includes('conv-new')));
+  } finally {
+    appStale.destroy();
+  }
+});
+
+test('Phase 3 lifecycle & defensive guards: post-switch render error consistency, poll lastOk reset, non-finite math/coords, explicit null env, and heads-up/change-note wiring', async () => {
+  // 1. Render throw after conv switch keeps #empty-state visible (never stranded hidden) and clears renderedConvId
+  const { app, dom } = setupApp();
+  try {
+    const doc = dom.document;
+    const conv1 = makeSnapshot({
+      conversationId: 'conv-1111-1111-1111-111111111111',
+      title: 'Conv 1',
+      contextWindow: 1_000_000,
+      steps: [
+        makeStep(1, { totalContext: 200_000 }),
+        makeStep(2, { totalContext: 268_000, delta: 68_000 }),
+      ],
+      compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, heavyBasis: 'learned', scanState: 'ready' },
+    });
+    app.render(conv1);
+    assert.equal(doc.getElementById('heads-up-banner').classList.contains('hidden'), false);
+    assert.equal(doc.getElementById('change-note').classList.contains('hidden'), false);
+
+    // Switch to broken conv -> throws, hides #dashboard, clears banner/note, and ensures #empty-state is visible
+    assert.throws(() => {
+      app.render({
+        hasData: true,
+        conversationId: 'conv-broken-2222-2222-222222222222',
+        contextWindow: 200_000,
+        currentContext: 10_000,
+        fillPct: 5,
+        latest: null,
+      });
+    });
+    assert.equal(doc.getElementById('dashboard').classList.contains('hidden'), true);
+    assert.equal(doc.getElementById('empty-state').classList.contains('hidden'), false);
+    assert.equal(doc.getElementById('heads-up-banner').classList.contains('hidden'), true);
+    assert.equal(doc.getElementById('change-note').classList.contains('hidden'), true);
+
+    // Non-finite tooltip coords fall back cleanly to anchorEl without NaNpx
+    app.render(conv1);
+    const tip = doc.getElementById('cm-tooltip');
+    dispatchPointer(doc.getElementById('ctx-limit'), 'pointerover', { clientX: NaN, clientY: Infinity });
+    assert.equal(tip.classList.contains('hidden'), false);
+    assert.equal(tip.style.left.includes('NaN'), false);
+    assert.equal(tip.style.top.includes('NaN'), false);
+  } finally {
+    app.destroy();
+  }
+
+  // 2. Explicit env.chartGuides: null bypasses global __ContextMonitorChartGuides and guards non-finite step totals
+  const domNull = createMonitorDom();
+  const clockNull = createFakeClock();
+  const { api: apiNull, uiUtils: utilsNull, chartGuides: guidesNull } = loadMonitorAppModule({
+    window: domNull.window,
+    document: domNull.document,
+    disableAutoBoot: true,
+    globals: { MutationObserver: domNull.MutationObserver },
+  });
+  assert.equal(utilsNull.niceScaleMax(Infinity), 1);
+  assert.equal(utilsNull.niceScaleMax(NaN), 1);
+  assert.equal(guidesNull.computeChartLayout([makeStep(1, { totalContext: Infinity })], { contextWindow: 200_000 }).scaleMax, 1.2);
+  assert.equal(
+    guidesNull.computeChartLayout([makeStep(1, { totalContext: Infinity }), makeStep(2, { totalContext: 100_000 })], { contextWindow: 200_000 }).scaleMax,
+    200_000
+  );
+
+  const appNullGuides = apiNull.createMonitorApp({
+    window: domNull.window,
+    document: domNull.document,
+    chartGuides: null,
+    MutationObserver: domNull.MutationObserver,
+    setTimeout: clockNull.setTimeout,
+    clearTimeout: clockNull.clearTimeout,
+    setInterval: clockNull.setInterval,
+    clearInterval: clockNull.clearInterval,
+    requestAnimationFrame: clockNull.requestAnimationFrame,
+    cancelAnimationFrame: clockNull.cancelAnimationFrame,
+    now: clockNull.now,
+    autoStart: false,
+    console: { warn() {}, error() {}, log() {} },
+  });
+  try {
+    const docNull = domNull.document;
+    appNullGuides.render(makeSnapshot({
+      contextWindow: 1_000_000,
+      steps: [
+        makeStep(1, { totalContext: NaN, cacheReadTokens: NaN }),
+        makeStep(2, { totalContext: Infinity, cacheReadTokens: 10_000 }),
+      ],
+      compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, heavyBasis: 'learned', scanState: 'ready' },
+    }));
+    // chartGuides: null must NOT fall back to global __ContextMonitorChartGuides
+    assert.equal(docNull.getElementById('guide-line-heavy').classList.contains('hidden'), true);
+    assert.equal(docNull.getElementById('guide-key-heavy').classList.contains('hidden'), true);
+    const bar1 = docNull.querySelector('.bar-col[data-turn="1"]');
+    assert.equal(bar1.querySelector('.bar-stack').style.height.includes('NaN'), false);
+    assert.equal(bar1.querySelector('.bar-stack').style.height, '3.00%');
+  } finally {
+    appNullGuides.destroy();
+  }
+
+  // 3. poll() resets lastOk & consecutiveErrors on conv switch so 2 failures immediately trigger Reconnecting (< STALE_AFTER_MS)
+  let failConv2 = false;
+  const { app: appSwitch, clock: clockSwitch, dom: domSwitch } = setupApp({
+    autoStart: true,
+    sidecar: { conversationId: 'conv-ok-1111-1111-111111111111' },
+    fetch: async (url) => {
+      if (failConv2 && url.includes('conv-fail')) {
+        throw new Error('ECONNREFUSED');
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ...makeSnapshot({ conversationId: 'conv-ok-1111-1111-111111111111' }), etag: 'ok-1' };
+        },
+      };
+    },
+  });
+  try {
+    const docSwitch = domSwitch.document;
+    await clockSwitch.flushMicrotasks();
+    assert.equal(docSwitch.getElementById('live-text').textContent, 'Live');
+
+    // Switch immediately after healthy poll (now - prevLastOk == 1200ms < 4800ms STALE_AFTER_MS)
+    failConv2 = true;
+    domSwitch.window.sidecar.conversationId = 'conv-fail-2222-2222-222222222222';
+    await clockSwitch.advanceTime(1200); // err 1
+    assert.equal(docSwitch.getElementById('live-text').textContent, 'Live');
+    await clockSwitch.advanceTime(1200); // err 2 -> lastOk === 0 so Reconnecting triggers immediately!
+    assert.equal(docSwitch.getElementById('live-text').textContent, 'Reconnecting');
+  } finally {
+    appSwitch.destroy();
   }
 });

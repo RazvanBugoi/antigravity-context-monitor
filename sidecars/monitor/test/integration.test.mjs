@@ -16,6 +16,7 @@ import { NO_CACHE, createMonitorService } from '../service.mjs';
 import {
   createFakeClock,
   createMonitorDom,
+  dispatchKey,
   dispatchPointer,
   loadMonitorAppModule,
 } from './dom-harness.mjs';
@@ -136,13 +137,17 @@ test('integration: static routes, forwarded conversationId/etag, subagents: null
       getTitle: () => 'Integration Chat',
     });
 
-    // Verify page + static routes (/ui-utils.js, /chart-guides.js, /calm-summary.js)
+    // Verify page + static routes (/ui-utils.js, /heads-up.js, /change-note.js, /chart-guides.js, /calm-summary.js)
     const page = svc.handlePage();
     assert.ok(page.body.includes(`/ui-utils.js?v=${svc.pluginVersion}`));
+    assert.ok(page.body.includes(`/heads-up.js?v=${svc.pluginVersion}`));
+    assert.ok(page.body.includes(`/change-note.js?v=${svc.pluginVersion}`));
     assert.ok(page.body.includes(`/chart-guides.js?v=${svc.pluginVersion}`));
     assert.ok(page.body.includes(`/calm-summary.js?v=${svc.pluginVersion}`));
     for (const [route, marker] of [
       ['/ui-utils.js', '__ContextMonitorUiUtils'],
+      ['/heads-up.js', '__ContextMonitorHeadsUp'],
+      ['/change-note.js', '__ContextMonitorChangeNote'],
       ['/chart-guides.js', '__ContextMonitorChartGuides'],
       ['/calm-summary.js', '__ContextMonitorCalmSummary'],
     ]) {
@@ -236,6 +241,369 @@ test('integration: static routes, forwarded conversationId/etag, subagents: null
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('integration: all 16 functional Phase 3 states (17 EXPERIENCE.md rows) via service -> poll', async () => {
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    const peerGemini1 = 'cccc0000-0000-0000-0000-000000000001';
+    const peerGemini2 = 'cccc0000-0000-0000-0000-000000000002';
+    const peerSingle = 'cccc0000-0000-0000-0000-000000000003';
+    const peerHighFull = 'cccc0000-0000-0000-0000-000000000004';
+    const emptyChatId = 'cccc0000-0000-0000-0000-000000000010';
+    const mainChatId = 'cccc0000-0000-0000-0000-000000000011';
+    const singleChatId = 'cccc0000-0000-0000-0000-000000000012';
+    const scanChatId = 'cccc0000-0000-0000-0000-000000000013';
+
+    // 2+ chat learned model: gemini-3-1-pro-high (~320k median, heavyAt 240k)
+    writeTranscript(appData, peerGemini1, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:00:00Z' },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 80_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:01:00Z' },
+    ]);
+    writeTranscript(appData, peerGemini2, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 340_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:02:00Z' },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 82_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:03:00Z' },
+    ]);
+    // 1-chat learned model: claude-sonnet-4-learned (~212k, heavyAt 159k -> 84.8% on 250k scale)
+    writeTranscript(appData, peerSingle, [
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-learned', input_tokens: 212_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:04:00Z' },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-learned', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:05:00Z' },
+    ]);
+    // Learned model for >=80% full-window check: claude-haiku-4-5 (200k window, observed 180k, heavyAt 135k)
+    writeTranscript(appData, peerHighFull, [
+      { type: 'PLANNER_RESPONSE', model: 'claude-haiku-4-5', input_tokens: 180_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:06:00Z' },
+      { type: 'PLANNER_RESPONSE', model: 'claude-haiku-4-5', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 50, created_at: '2026-12-01T07:07:00Z' },
+    ]);
+
+    // Empty chat (0 steps)
+    writeFileSync(
+      (() => {
+        const d = join(appData, 'brain', emptyChatId, '.system_generated', 'logs');
+        mkdirSync(d, { recursive: true });
+        return join(d, 'transcript.jsonl');
+      })(),
+      ''
+    );
+
+    // Cold startup scan chat starting at 250k (>= 240k once scan finishes)
+    writeTranscript(appData, scanChatId, [
+      { type: 'USER_INPUT', text: 'Refactor' },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 250_000, cache_read_tokens: 0, output_tokens: 100, created_at: '2026-12-01T09:59:45Z' },
+    ]);
+
+    // Single-observation 84.8% flip chat
+    writeTranscript(appData, singleChatId, [
+      { type: 'USER_INPUT', text: 'Check 84.8% flip' },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-learned', input_tokens: 20_000, cache_read_tokens: 155_000, output_tokens: 100, created_at: '2026-12-01T09:59:30Z' },
+    ]);
+
+    // Main journey chat starting at Turn 1
+    const mainPath = writeTranscript(appData, mainChatId, [
+      { type: 'USER_INPUT', text: 'Start task' },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 120, created_at: '2026-12-01T09:59:50Z' },
+    ]);
+
+    const svc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      getTitle: () => 'Phase 3 Matrix',
+    });
+
+    const clock = createFakeClock(Date.parse('2026-12-01T10:00:00Z'));
+    const dom = createMonitorDom({
+      width: 360,
+      height: 640,
+      measureRect: (el) => {
+        if (el.id === 'cm-tooltip') {
+          if (el.classList.contains('hidden')) return { left: 0, top: 0, width: 0, height: 0 };
+          const rows = (el.innerHTML.match(/tt-row|tt-note/g) || []).length;
+          return { left: 0, top: 0, width: 220, height: 50 + rows * 18 };
+        }
+        if (el.id === 'fast-memory-trigger') return { left: 20, top: 200, width: 140, height: 22 };
+        if (el.id === 'guide-pill-compact') return { left: 190, top: 365, width: 140, height: 18 };
+        return { left: 20, top: 20, width: 80, height: 20 };
+      },
+    });
+    let failNetwork = false;
+    const fetchImpl = async (url) => {
+      if (failNetwork) throw new Error('ECONNREFUSED');
+      const parsed = new URL(url, 'http://127.0.0.1');
+      const payload = svc.handleContext({
+        conversationId: parsed.searchParams.get('conversationId') || '',
+        etag: parsed.searchParams.get('etag') || '',
+      });
+      return { ok: true, status: 200, async json() { return payload; } };
+    };
+    const { api } = loadMonitorAppModule({
+      window: dom.window,
+      document: dom.document,
+      disableAutoBoot: true,
+      globals: { fetch: fetchImpl, MutationObserver: dom.MutationObserver },
+    });
+    const app = api.createMonitorApp({
+      window: dom.window,
+      document: dom.document,
+      fetch: fetchImpl,
+      getComputedStyle: () => ({ color: 'rgb(247, 247, 248)' }),
+      MutationObserver: dom.MutationObserver,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      requestAnimationFrame: clock.requestAnimationFrame,
+      cancelAnimationFrame: clock.cancelAnimationFrame,
+      now: clock.now,
+      autoStart: true,
+      console: { warn() {}, error() {}, log() {} },
+    });
+
+    try {
+      const doc = dom.document;
+      const tip = doc.getElementById('cm-tooltip');
+      const banner = doc.getElementById('heads-up-banner');
+      const noteEl = doc.getElementById('change-note');
+
+      // State 2: No conversation selected
+      await clock.flushMicrotasks();
+      assert.equal(doc.getElementById('empty-state').classList.contains('hidden'), false);
+      assert.equal(doc.getElementById('empty-heading').textContent, 'No conversation selected');
+      assert.equal(doc.getElementById('dashboard').classList.contains('hidden'), true);
+
+      // State 1: Cold startup scan -> hidden heads-up banner while scanning, then reveals in place without stealing focus
+      dom.window.sidecar = { conversationId: scanChatId };
+      await clock.advanceTime(1200);
+      assert.equal(banner.classList.contains('hidden'), true);
+      assert.equal(doc.getElementById('guide-key-unlearned').textContent, 'Checking chat history…');
+      const fastMemBtn = doc.getElementById('fast-memory-trigger');
+      fastMemBtn.focus();
+      assert.equal(doc.activeElement, fastMemBtn);
+      assert.equal(tip.classList.contains('hidden'), false);
+
+      await svc.whenScanReady();
+      await clock.advanceTime(1200);
+      assert.equal(banner.classList.contains('hidden'), false);
+      assert.ok(doc.getElementById('heads-up-copy').textContent.includes('usually happens around ~320k'));
+      assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Getting close to compact');
+      assert.equal(doc.activeElement, fastMemBtn);
+      assert.equal(tip.classList.contains('hidden'), false);
+      dispatchKey(fastMemBtn, 'Escape');
+
+      // State 3: Brand-new empty chat
+      dom.window.sidecar.conversationId = emptyChatId;
+      await clock.advanceTime(1200);
+      assert.equal(doc.getElementById('empty-heading').textContent, 'Waiting for first reply');
+      assert.equal(doc.getElementById('empty-state').classList.contains('is-error'), false);
+
+      // State 8 (1 chat) & State 10 (84.8% >= 81.5% downward pill flip)
+      dom.window.sidecar.conversationId = singleChatId;
+      await clock.advanceTime(1200);
+      assert.equal(banner.classList.contains('hidden'), false);
+      assert.ok(doc.getElementById('heads-up-copy').textContent.includes('happened around ~212k on this model before.'));
+      assert.equal(doc.getElementById('guide-pill-compact').style.top, '3px');
+      assert.equal(doc.getElementById('guide-pill-compact').style.bottom, 'auto');
+
+      // State 5: First reply (Turn 1) -> First reply, #change-note hidden
+      dom.window.sidecar.conversationId = mainChatId;
+      await clock.advanceTime(1200);
+      assert.equal(doc.getElementById('memory-status-pill').textContent, 'First reply');
+      assert.equal(noteEl.classList.contains('hidden'), true);
+      assert.equal(banner.classList.contains('hidden'), true);
+
+      // State 6: Normal steady turn -> #change-note hidden
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 6_000, cache_read_tokens: 40_000, output_tokens: 100, created_at: '2026-12-01T10:00:10Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(noteEl.classList.contains('hidden'), true);
+      assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Plenty of room');
+
+      // State 7 (Priority 4 parallel batch) + State 14 (live update while inspecting)
+      fastMemBtn.focus();
+      const beforeTipHtml = tip.innerHTML;
+      appendFileSync(mainPath, [
+        { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', tool_calls: [
+          { name: 'read_file' }, { name: 'read_file' }, { name: 'run_command' },
+        ], input_tokens: 6_000, cache_read_tokens: 40_000, output_tokens: 80, created_at: '2026-12-01T10:00:20Z' },
+        { type: 'GENERIC', source: 'TOOL', content: 'a'.repeat(30_000) },
+        { type: 'GENERIC', source: 'TOOL', content: 'b'.repeat(30_000) },
+        { type: 'GENERIC', source: 'TOOL', content: 'c'.repeat(30_000) },
+        { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 46_000, cache_read_tokens: 46_000, output_tokens: 120, created_at: '2026-12-01T10:00:25Z' },
+      ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(doc.activeElement, fastMemBtn);
+      assert.equal(tip.classList.contains('hidden'), false);
+      assert.notEqual(tip.innerHTML, beforeTipHtml);
+      assert.equal(noteEl.classList.contains('hidden'), false);
+      assert.equal(doc.getElementById('change-note-title').textContent, 'Why it changed: Finished 3 parallel actions with large output');
+      dispatchKey(fastMemBtn, 'Escape');
+
+      // Auto-hide #change-note on next steady reply
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 4_000, cache_read_tokens: 92_000, output_tokens: 90, created_at: '2026-12-01T10:00:35Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(noteEl.classList.contains('hidden'), true);
+
+      // State 8 (2+ chats) -> climb >= 240k on gemini-3-1-pro-high (268k / 1.00M)
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 172_000, cache_read_tokens: 96_000, output_tokens: 100, created_at: '2026-12-01T10:00:45Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(banner.classList.contains('hidden'), false);
+      assert.ok(doc.getElementById('heads-up-copy').textContent.includes('usually happens around ~320k'));
+      assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Getting close to compact');
+      assert.equal(doc.getElementById('ctx-bar').style.width, '26.8%');
+      assert.equal(doc.getElementById('ctx-bar').className, 'bar-fill warn');
+
+      // State 11: Post-compaction recovery -> drops below 240k, clears banner, swaps #change-note
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 12_000, cache_read_tokens: 72_200, output_tokens: 100, created_at: '2026-12-01T10:00:55Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(banner.classList.contains('hidden'), true);
+      assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Plenty of room');
+      assert.equal(doc.getElementById('change-note-title').textContent, 'Why it changed: Chat auto-compacted earlier steps');
+
+      // State 7 (manual /compact)
+      appendFileSync(mainPath, [
+        { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 160_000, cache_read_tokens: 80_000, output_tokens: 100, created_at: '2026-12-01T10:01:05Z' },
+        { type: 'USER_INPUT', text: '/compact' },
+        { type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 10_000, cache_read_tokens: 60_000, output_tokens: 90, created_at: '2026-12-01T10:01:10Z' },
+      ].map((r) => JSON.stringify(r)).join('\n') + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(doc.getElementById('change-note-title').textContent, 'Why it changed: You ran /compact to shorten earlier steps');
+
+      // State 7 (Priority 3 pause past window)
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 90_000, cache_read_tokens: 10_000, output_tokens: 90, created_at: '2026-12-01T10:36:10Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(doc.getElementById('change-note-title').textContent, 'Why it changed: Fast memory cooled off after a pause');
+
+      // State 12: High full-window usage (>= 80%) on learned claude-haiku-4-5 (164k / 200k = 82.0%)
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'PLANNER_RESPONSE', model: 'claude-haiku-4-5', input_tokens: 20_000, cache_read_tokens: 144_000, output_tokens: 90, created_at: '2026-12-01T10:36:20Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Nearly full');
+      assert.equal(doc.getElementById('ctx-bar').className, 'bar-fill error');
+      assert.equal(banner.classList.contains('hidden'), false);
+
+      // State 9 & State 13: Mid-chat switch from learned -> unlearned past starter heavyAt (148k > 140k) while inspecting #guide-pill-compact
+      dispatchPointer(doc.getElementById('guide-pill-compact'), 'pointerover', { clientX: 210, clientY: 365 });
+      assert.equal(tip.classList.contains('hidden'), false);
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'PLANNER_RESPONSE', model: 'claude-opus-4-new', input_tokens: 138_000, cache_read_tokens: 10_000, output_tokens: 90, created_at: '2026-12-01T10:36:30Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(banner.classList.contains('hidden'), true);
+      assert.equal(doc.getElementById('guide-line-compact').classList.contains('hidden'), true);
+      assert.equal(doc.getElementById('guide-pill-heavy').textContent, 'Getting heavy · 140k');
+      assert.equal(doc.getElementById('change-note-title').textContent, 'Why it changed: Switched to Claude Opus 4 New');
+      assert.equal(tip.classList.contains('hidden'), true);
+      assert.ok(doc.getElementById('memory-status-pill').textContent.startsWith('Warm ·'));
+
+      // State 16: Collapsed Recent replies + bar click auto-expands honoring prefers-reduced-motion
+      const repliesToggle = doc.getElementById('replies-toggle');
+      repliesToggle.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+      assert.equal(doc.getElementById('steps-body').classList.contains('hidden'), true);
+      dom.window.matchMedia = () => ({ matches: true });
+      doc.querySelector('.bar-col[data-turn="1"]').dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+      assert.equal(doc.getElementById('steps-body').classList.contains('hidden'), false);
+      assert.equal(repliesToggle.textContent, 'Hide');
+      assert.equal(doc.querySelector('.step-row[data-turn="1"]').classList.contains('step-highlight'), true);
+
+      // State 15: Reconnecting / stale sidecar preserves dashboard readings
+      failNetwork = true;
+      await clock.advanceTime(1200);
+      await clock.advanceTime(1200);
+      await clock.advanceTime(1800);
+      await clock.advanceTime(2700);
+      assert.equal(doc.getElementById('live-text').textContent, 'Reconnecting');
+      assert.equal(doc.getElementById('live-pill').classList.contains('stale'), true);
+      assert.equal(doc.getElementById('dashboard').classList.contains('hidden'), false);
+    } finally {
+      app.destroy();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('integration: 300px, 360px, and 440px responsive widths in light & dark themes clamp tooltips with zero overflow', () => {
+  for (const width of [300, 360, 440]) {
+    for (const [theme, bg] of [['light', 'rgb(247, 247, 248)'], ['dark', 'rgb(19, 21, 25)']]) {
+      const dom = createMonitorDom({
+        width,
+        height: 640,
+        measureRect: (el) => {
+          if (el.id === 'cm-tooltip') {
+            if (el.classList.contains('hidden')) return { left: 0, top: 0, width: 0, height: 0 };
+            return { left: 0, top: 0, width: 220, height: 110 };
+          }
+          if (el.id === 'ctx-limit') return { left: width - 110, top: 90, width: 100, height: 18 };
+          return { left: 16, top: 20, width: 80, height: 20 };
+        },
+      });
+      const clock = createFakeClock();
+      const { api } = loadMonitorAppModule({
+        window: dom.window,
+        document: dom.document,
+        disableAutoBoot: true,
+        globals: { MutationObserver: dom.MutationObserver },
+      });
+      const app = api.createMonitorApp({
+        window: dom.window,
+        document: dom.document,
+        getComputedStyle: () => ({ color: bg }),
+        MutationObserver: dom.MutationObserver,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        setInterval: clock.setInterval,
+        clearInterval: clock.clearInterval,
+        requestAnimationFrame: clock.requestAnimationFrame,
+        cancelAnimationFrame: clock.cancelAnimationFrame,
+        now: clock.now,
+        autoStart: false,
+        console: { warn() {}, error() {}, log() {} },
+      });
+      try {
+        const doc = dom.document;
+        assert.equal(doc.documentElement.dataset.theme, theme);
+        app.render({
+          hasData: true,
+          conversationId: 'resp-1111-1111-1111-111111111111',
+          title: 'Responsive Theme Check',
+          model: 'gemini-3-1-pro-high',
+          modelLabel: 'Gemini 3.1 Pro High',
+          modelFamily: 'gemini',
+          contextWindow: 1_000_000,
+          currentContext: 268_000,
+          remainingTokens: 732_000,
+          fillPct: 26.8,
+          userTurns: 4,
+          modelSteps: 2,
+          compactions: 0,
+          compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, heavyBasis: 'learned', scanState: 'ready' },
+          latest: { turnNum: 2, createdAt: '2026-12-01T09:59:50Z', totalContext: 268_000, cacheReadTokens: 200_000, freshTokens: 68_000, outputTokens: 200, cacheHitPct: 74.6, delta: 24_000 },
+          steps: [
+            { turnNum: 1, createdAt: '2026-12-01T09:59:00Z', totalContext: 244_000, cacheReadTokens: 200_000, freshTokens: 44_000, outputTokens: 150, cacheHitPct: 82, delta: 244_000 },
+            { turnNum: 2, createdAt: '2026-12-01T09:59:50Z', totalContext: 268_000, cacheReadTokens: 200_000, freshTokens: 68_000, outputTokens: 200, cacheHitPct: 74.6, delta: 24_000 },
+          ],
+          totals: { cacheRead: 400_000, freshInput: 112_000, output: 350, sessionCacheHitPct: 78.1, warmCacheHitPct: 74.6, mediaItems: 0, mediaSteps: 0, toolCalls: 0, toolReturns: 0 },
+        });
+        assert.equal(doc.getElementById('heads-up-banner').classList.contains('hidden'), false);
+        assert.equal(doc.getElementById('change-note').classList.contains('hidden'), false);
+        dispatchPointer(doc.getElementById('ctx-limit'), 'pointerover', { clientX: width - 10, clientY: 95 });
+        const tip = doc.getElementById('cm-tooltip');
+        const leftPx = parseInt(tip.style.left, 10);
+        assert.ok(leftPx >= 8 && leftPx + 220 <= width - 8, `tooltip overflow at ${width}px (${theme}): left=${leftPx}`);
+      } finally {
+        app.destroy();
+      }
+    }
   }
 });
 

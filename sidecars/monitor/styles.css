@@ -258,6 +258,67 @@ body {
   gap: 10px;
 }
 
+/* Early 75% Auto-Compaction Heads-Up Banner */
+.heads-up-banner {
+  background: var(--cm-guide-heavy-bg);
+  border: 1px solid var(--cm-guide-heavy-border);
+  border-radius: 10px;
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.heads-up-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--cm-guide-heavy-text);
+}
+
+.heads-up-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--cm-ink-primary);
+}
+
+.heads-up-body code {
+  font-family: var(--cm-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--cm-surface-card);
+  border: 1px solid var(--cm-border-subtle);
+  color: var(--cm-ink-primary);
+}
+
+/* Why it changed note */
+.change-note {
+  background: var(--cm-surface-subtle);
+  border: 1px solid var(--cm-border-subtle);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.change-note-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--cm-ink-primary);
+}
+
+.change-note-body {
+  font-size: 11.5px;
+  color: var(--cm-ink-muted);
+  line-height: 1.4;
+}
+
 .card {
   background: var(--cm-surface-card);
   border: 1px solid var(--cm-border-subtle);

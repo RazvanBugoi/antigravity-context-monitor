@@ -188,13 +188,24 @@ test('ui-utils exports unified formatting, escaping, and scale utilities', () =>
 });
 
 test('unified summary card renders Chat space, C4 full-window anchor, status tiers, and footer helpers', () => {
-  const { app, dom } = setupSummary();
+  const { app, calmSummary, dom } = setupSummary();
   try {
     const doc = dom.document;
     const statusPill = doc.getElementById('ctx-status-pill');
     const ctxBar = doc.getElementById('ctx-bar');
 
-    // < 45% -> Plenty of room, even when learned heavyAt is crossed (Story 3.2->3.3 seam keeps heads-up dormant)
+    // < 45% without learned heads-up (even past starter 160k) -> Plenty of room
+    app.render(makeSnapshot({
+      contextWindow: 1_000_000,
+      steps: [makeStep(1, { totalContext: 200_000, delta: 10_000 })],
+      compactionGuide: { observedCompactTokens: null, sampleCount: 0, heavyAt: 160_000, heavyBasis: 'starter_default', scanState: 'ready' },
+    }));
+    assert.equal(statusPill.textContent, 'Plenty of room');
+    assert.equal(statusPill.className, 'status-pill ok');
+    assert.equal(ctxBar.style.width, '20%');
+    assert.equal(ctxBar.className, 'bar-fill');
+
+    // < 45% with learned heavyAt crossed -> Getting close to compact + warn bar while width stays anchored to 1.00M (C4)
     app.render(makeSnapshot({
       contextWindow: 1_000_000,
       steps: [makeStep(1, { totalContext: 268_000, delta: 14_800 })],
@@ -208,10 +219,10 @@ test('unified summary card renders Chat space, C4 full-window anchor, status tie
     assert.equal(doc.getElementById('ctx-current').textContent, '268k');
     assert.equal(doc.getElementById('ctx-limit').textContent, '/ 1.00M full window');
     assert.equal(doc.getElementById('space-delta').textContent, '+14.8k added');
-    assert.equal(statusPill.textContent, 'Plenty of room');
-    assert.equal(statusPill.className, 'status-pill ok');
+    assert.equal(statusPill.textContent, 'Getting close to compact');
+    assert.equal(statusPill.className, 'status-pill warn');
     assert.equal(ctxBar.style.width, '26.8%');
-    assert.equal(ctxBar.className, 'bar-fill');
+    assert.equal(ctxBar.className, 'bar-fill warn');
     assert.ok(doc.getElementById('ctx-headroom').textContent.includes('732k left before full window'));
     assert.ok(doc.getElementById('ctx-headroom').textContent.includes('~1 reply'));
     assert.ok(doc.getElementById('ctx-headroom').textContent.includes('1 compact'));
@@ -219,6 +230,21 @@ test('unified summary card renders Chat space, C4 full-window anchor, status tie
     assert.equal(doc.getElementById('stat-turns').textContent, '1 turn · 1 reply');
     assert.equal(doc.getElementById('stat-output').textContent, '250 output');
     assert.equal(doc.getElementById('stat-helpers-wrap').textContent, '1 helper · 5.40k');
+
+    // Negative sub.count is guarded in both footer wrap and helpers tooltip
+    const negSnap = makeSnapshot({
+      contextWindow: 200_000,
+      steps: [makeStep(1, { totalContext: 50_000 })],
+      subagents: { count: -1, totalInput: 5_000, output: 100, steps: 1, cacheHitPct: 50, items: [] },
+    });
+    app.render(negSnap);
+    assert.equal(doc.getElementById('stat-helpers-wrap').classList.contains('hidden'), true);
+    assert.equal(doc.getElementById('stat-helpers-wrap').textContent, '');
+    assert.equal(calmSummary.buildHelpersTooltip(negSnap), '');
+
+    // >= 80% overrides hasLearnedHeadsUp -> Nearly full
+    assert.deepEqual({ ...calmSummary.resolveCtxStatus(82, true) }, { label: 'Nearly full', cls: 'error' });
+    assert.deepEqual({ ...calmSummary.resolveCtxStatus(26.8, true) }, { label: 'Getting close to compact', cls: 'warn' });
 
     // 45%..69.9% -> Past halfway (bar turns warn at >= 60%)
     app.render(makeSnapshot({

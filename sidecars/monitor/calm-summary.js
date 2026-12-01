@@ -35,14 +35,15 @@
     return 'No change';
   }
 
-  function resolveCtxStatus(fillPct) {
+  function resolveCtxStatus(fillPct, hasLearnedHeadsUp = false) {
     if (fillPct >= 80) return { label: 'Nearly full', cls: 'error' };
+    if (hasLearnedHeadsUp) return { label: 'Getting close to compact', cls: 'warn' };
     if (fillPct >= 70) return { label: 'Getting full', cls: 'warn' };
     if (fillPct >= 45) return { label: 'Past halfway', cls: 'ok' };
     return { label: 'Plenty of room', cls: 'ok' };
   }
 
-  function renderSummaryCard(doc, snap) {
+  function renderSummaryCard(doc, snap, hasLearnedHeadsUpArg) {
     if (!doc || !snap) return;
     const latest = snap.latest;
     if (!latest || typeof latest !== 'object') {
@@ -50,19 +51,26 @@
     }
     const $ = (id) => doc.getElementById(id);
     const fill = Math.min(100, Math.max(0, Number(snap.fillPct) || 0));
+    const hasLearnedHeadsUp =
+      typeof hasLearnedHeadsUpArg === 'boolean'
+        ? hasLearnedHeadsUpArg
+        : Boolean(globalThis.__ContextMonitorHeadsUp?.isLearnedHeadsUpActive?.(snap));
 
     setTextIfChanged($('ctx-current'), fmtGuideTokens(snap.currentContext));
     setTextIfChanged($('ctx-limit'), `/ ${fmtGuideTokens(snap.contextWindow)} full window`);
     setTextIfChanged($('space-delta'), resolveSpaceDelta(latest));
 
-    const status = resolveCtxStatus(fill);
+    const status = resolveCtxStatus(fill, hasLearnedHeadsUp);
     const pillEl = $('ctx-status-pill');
     setTextIfChanged(pillEl, status.label);
     setClassIfChanged(pillEl, `status-pill ${status.cls}`);
 
     const barEl = $('ctx-bar');
     setStyleIfChanged(barEl, 'width', `${Math.min(100, Math.max(fill, 1))}%`);
-    setClassIfChanged(barEl, `bar-fill${fill >= 80 ? ' error' : fill >= 60 ? ' warn' : ''}`);
+    setClassIfChanged(
+      barEl,
+      `bar-fill${fill >= 80 ? ' error' : fill >= 60 || hasLearnedHeadsUp ? ' warn' : ''}`
+    );
 
     const headroomEl = $('ctx-headroom');
     if (headroomEl) {
@@ -109,12 +117,13 @@
     const helpersWrap = $('stat-helpers-wrap');
     if (helpersWrap) {
       const sub = snap.subagents;
-      if (sub?.count > 0) {
+      const subCount = Math.floor(Number(sub?.count));
+      if (Number.isFinite(subCount) && subCount > 0) {
         const suffix = sub.truncated ? '+' : '';
-        const noun = sub.count === 1 && !sub.truncated ? 'helper' : 'helpers';
+        const noun = subCount === 1 && !sub.truncated ? 'helper' : 'helpers';
         setTextIfChanged(
           helpersWrap,
-          `${sub.count}${suffix} ${noun} · ${fmtGuideTokens(sub.totalInput)}`
+          `${subCount}${suffix} ${noun} · ${fmtGuideTokens(sub.totalInput)}`
         );
         helpersWrap.classList.remove('hidden');
       } else {
@@ -406,7 +415,8 @@
 
   function buildHelpersTooltip(snap) {
     const sub = snap?.subagents;
-    if (!sub || !sub.count) return '';
+    const subCount = Math.floor(Number(sub?.count));
+    if (!sub || !Number.isFinite(subCount) || subCount <= 0) return '';
     const allItems = Array.isArray(sub.items) ? sub.items : [];
     const items = allItems.slice(0, 6);
     const totalInput = Number(sub.totalInput) || 0;
@@ -443,10 +453,10 @@
       ? '<div class="tt-note">Unreadable helper transcripts are excluded from helper totals.</div>'
       : '';
     const truncNote = sub.truncated
-      ? `<div class="tt-note">Stopped at ${sub.count} helper cap to keep polling fast.</div>`
+      ? `<div class="tt-note">Stopped at ${subCount} helper cap to keep polling fast.</div>`
       : '';
 
-    return `<div class="tt-head"><span>Helpers (${sub.count}${sub.truncated ? '+' : ''})</span><span>${fmtGuideTokens(totalInput)} in</span></div>` +
+    return `<div class="tt-head"><span>Helpers (${subCount}${sub.truncated ? '+' : ''})</span><span>${fmtGuideTokens(totalInput)} in</span></div>` +
       `<div class="tt-row"><span class="tt-k">Combined reuse / replies</span><span class="tt-v">${cacheHitPct.toFixed(1)}% · ${steps} ${steps === 1 ? 'reply' : 'replies'} · ${fmtGuideTokens(output)} output</span></div>` +
       listHeader + listHtml + more + unreadableNote + truncNote +
       '<div class="tt-note">Includes nested subagents and swarm workers aggregated once without double-counting.</div>';
@@ -553,6 +563,7 @@
   }
 
   globalThis.__ContextMonitorCalmSummary = {
+    resolveCtxStatus,
     renderSummaryCard,
     renderFreshness,
     formatStepDelta,

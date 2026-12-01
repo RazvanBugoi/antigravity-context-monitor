@@ -38,6 +38,19 @@
     </section>
 
     <div id="dashboard" class="dashboard hidden">
+      <!-- Early 75% Auto-Compaction Heads-Up Banner -->
+      <section id="heads-up-banner" class="heads-up-banner hidden" role="status">
+        <div class="heads-up-title">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 1.5L14.5 13.5H1.5L8 1.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M8 6V9.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            <circle cx="8" cy="11.6" r="0.9" fill="currentColor"/>
+          </svg>
+          <span id="heads-up-heading">Getting close to auto-compact</span>
+        </div>
+        <p id="heads-up-copy" class="heads-up-body"></p>
+      </section>
+
       <!-- Unified Calm Summary Card -->
       <section class="card summary-card">
         <div class="card-head">
@@ -83,6 +96,12 @@
             </div>
           </div>
         </div>
+      </section>
+
+      <!-- Conditional "Why it changed" Note -->
+      <section id="change-note" class="change-note hidden" aria-live="polite">
+        <div id="change-note-title" class="change-note-title"></div>
+        <div id="change-note-body" class="change-note-body"></div>
       </section>
 
       <!-- Trend Chart -->
@@ -164,6 +183,8 @@
   <div id="cm-tooltip" class="cm-tooltip hidden" role="tooltip"></div>
 
   <script src="/ui-utils.js?v={{VERSION}}"></script>
+  <script src="/heads-up.js?v={{VERSION}}"></script>
+  <script src="/change-note.js?v={{VERSION}}"></script>
   <script src="/chart-guides.js?v={{VERSION}}"></script>
   <script src="/calm-summary.js?v={{VERSION}}"></script>
   <script src="/app.js?v={{VERSION}}"></script>

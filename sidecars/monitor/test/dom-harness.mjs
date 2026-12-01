@@ -7,6 +7,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MONITOR_DIR = dirname(__dirname);
 const INDEX_HTML_PATH = join(MONITOR_DIR, 'index.html');
 const UI_UTILS_JS_PATH = join(MONITOR_DIR, 'ui-utils.js');
+const HEADS_UP_JS_PATH = join(MONITOR_DIR, 'heads-up.js');
+const CHANGE_NOTE_JS_PATH = join(MONITOR_DIR, 'change-note.js');
 const CHART_GUIDES_JS_PATH = join(MONITOR_DIR, 'chart-guides.js');
 const CALM_SUMMARY_JS_PATH = join(MONITOR_DIR, 'calm-summary.js');
 const APP_JS_PATH = join(MONITOR_DIR, 'app.js');
@@ -1350,6 +1352,8 @@ export function createMonitorDom(options = {}) {
 
 export function loadMonitorAppModule({ window, document, disableAutoBoot = true, globals = {} } = {}) {
   const utilsCode = readFileSync(UI_UTILS_JS_PATH, 'utf8');
+  const headsUpCode = readFileSync(HEADS_UP_JS_PATH, 'utf8');
+  const changeNoteCode = readFileSync(CHANGE_NOTE_JS_PATH, 'utf8');
   const guidesCode = readFileSync(CHART_GUIDES_JS_PATH, 'utf8');
   const calmSummaryCode = readFileSync(CALM_SUMMARY_JS_PATH, 'utf8');
   const code = readFileSync(APP_JS_PATH, 'utf8');
@@ -1372,6 +1376,8 @@ export function loadMonitorAppModule({ window, document, disableAutoBoot = true,
   sandbox.globalThis = sandbox;
   const ctx = vm.createContext(sandbox);
   vm.runInContext(utilsCode, ctx, { filename: UI_UTILS_JS_PATH });
+  vm.runInContext(headsUpCode, ctx, { filename: HEADS_UP_JS_PATH });
+  vm.runInContext(changeNoteCode, ctx, { filename: CHANGE_NOTE_JS_PATH });
   vm.runInContext(guidesCode, ctx, { filename: CHART_GUIDES_JS_PATH });
   vm.runInContext(calmSummaryCode, ctx, { filename: CALM_SUMMARY_JS_PATH });
   vm.runInContext(code, ctx, { filename: APP_JS_PATH });
@@ -1379,6 +1385,8 @@ export function loadMonitorAppModule({ window, document, disableAutoBoot = true,
     context: ctx,
     api: ctx.__ContextMonitorApp,
     uiUtils: ctx.__ContextMonitorUiUtils,
+    headsUp: ctx.__ContextMonitorHeadsUp,
+    changeNote: ctx.__ContextMonitorChangeNote,
     chartGuides: ctx.__ContextMonitorChartGuides,
     calmSummary: ctx.__ContextMonitorCalmSummary,
   };

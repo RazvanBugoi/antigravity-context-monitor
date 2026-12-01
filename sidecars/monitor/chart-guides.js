@@ -112,7 +112,13 @@
 
     const chartSteps = Array.isArray(steps) ? steps.slice(-MAX_CHART_STEPS) : [];
     const maxBar = chartSteps.length > 0
-      ? Math.max(...chartSteps.map((s) => Number(s?.totalContext) || 0), 1)
+      ? Math.max(
+          ...chartSteps.map((s) => {
+            const t = Number(s?.totalContext);
+            return Number.isFinite(t) && t > 0 ? t : 0;
+          }),
+          1
+        )
       : 1;
     const includeGuides = maxBar >= heavyAt * REVEAL_RATIO;
     const rawMax = includeGuides

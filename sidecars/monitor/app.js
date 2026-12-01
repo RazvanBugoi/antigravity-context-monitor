@@ -65,9 +65,21 @@
     const now = env.now ?? (() => Date.now());
     const log = env.console ?? console;
     const chartGuides =
-      env.chartGuides ?? win.__ContextMonitorChartGuides ?? globalThis.__ContextMonitorChartGuides ?? null;
+      'chartGuides' in env
+        ? env.chartGuides
+        : win.__ContextMonitorChartGuides ?? globalThis.__ContextMonitorChartGuides ?? null;
     const calmSummary =
-      env.calmSummary ?? win.__ContextMonitorCalmSummary ?? globalThis.__ContextMonitorCalmSummary ?? null;
+      'calmSummary' in env
+        ? env.calmSummary
+        : win.__ContextMonitorCalmSummary ?? globalThis.__ContextMonitorCalmSummary ?? null;
+    const headsUp =
+      'headsUp' in env
+        ? env.headsUp
+        : win.__ContextMonitorHeadsUp ?? globalThis.__ContextMonitorHeadsUp ?? null;
+    const changeNote =
+      'changeNote' in env
+        ? env.changeNote
+        : win.__ContextMonitorChangeNote ?? globalThis.__ContextMonitorChangeNote ?? null;
 
     const $ = (id) => doc.getElementById(id);
     const params = new SearchParams(loc?.search || '');
@@ -262,7 +274,7 @@
     function positionTooltip(clientX, clientY, anchorEl) {
       const el = getTooltipEl();
       if (!el || el.classList.contains('hidden')) return;
-      const hasCoords = typeof clientX === 'number' && typeof clientY === 'number';
+      const hasCoords = Number.isFinite(clientX) && Number.isFinite(clientY);
       if (!hasCoords && !anchorEl) return;
       const margin = 8;
       const vw = win.innerWidth;
@@ -285,6 +297,7 @@
         if (y < margin) y = ar.bottom + 8;
       }
 
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
       x = Math.max(margin, Math.min(vw - rect.width - margin, x));
       y = Math.max(margin, Math.min(vh - rect.height - margin, y));
       el.style.left = `${Math.round(x)}px`;
@@ -316,7 +329,7 @@
       }
       const el = getTooltipEl();
       if (!el) return;
-      const pos = typeof clientX === 'number' && typeof clientY === 'number'
+      const pos = Number.isFinite(clientX) && Number.isFinite(clientY)
         ? { x: clientX, y: clientY }
         : null;
       activeTip = {
@@ -398,7 +411,7 @@
         }
         return;
       }
-      if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+      if (Number.isFinite(e.clientX) && Number.isFinite(e.clientY)) {
         activeTip.pos = { x: e.clientX, y: e.clientY };
       }
       positionTooltip(activeTip.pos?.x, activeTip.pos?.y, activeTip.target);
@@ -474,15 +487,39 @@
       }
     }
 
-    function resetConversationState() {
+    function resetConversationState(ensureEmptyVisible = false) {
       hideTooltip();
       setLinkedBar(null);
       clearStepHighlights();
       blurDashboardFocus();
       clearDynamicLists();
+      headsUp?.clearHeadsUpBanner?.(doc);
+      changeNote?.clearChangeNote?.(doc);
       $('dashboard')?.classList.add('hidden');
+      renderedConvId = '';
       lastSnap = null;
       stepByTurn.clear();
+      if (ensureEmptyVisible) {
+        const emptyCard = $('empty-state');
+        if (emptyCard) {
+          emptyCard.classList.remove('is-error');
+          emptyCard.classList.remove('hidden');
+        }
+        const emptyIcon = emptyCard?.querySelector('.empty-icon');
+        if (emptyIcon) emptyIcon.textContent = '◎';
+        const emptyHeading = $('empty-heading');
+        if (emptyHeading) emptyHeading.textContent = 'Waiting for first reply';
+        const emptySub = $('empty-sub');
+        if (emptySub) {
+          emptySub.textContent =
+            'Chat space and fast-memory status will appear automatically as soon as the model responds.';
+        }
+        const emptyDetail = $('empty-error-detail');
+        if (emptyDetail) {
+          emptyDetail.textContent = '';
+          emptyDetail.classList.add('hidden');
+        }
+      }
     }
 
     function captureFocusDesc() {
@@ -629,15 +666,22 @@
 
     function updateBarNode(col, s, scaleMax) {
       const parts = barParts.get(col);
-      const totalH = Math.max(3, Math.min(100, (s.totalContext / scaleMax) * 100));
-      const reusedShare = s.totalContext > 0 ? (s.cacheReadTokens / s.totalContext) * 100 : 0;
+      const rawTotal = Number(s.totalContext);
+      const safeTotal = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0;
+      const safeScale = Number.isFinite(scaleMax) && scaleMax > 0 ? scaleMax : 1;
+      const totalH = Math.max(3, Math.min(100, (safeTotal / safeScale) * 100));
+      const rawCached = Number(s.cacheReadTokens);
+      const safeCached = Number.isFinite(rawCached) && rawCached > 0 ? rawCached : 0;
+      const reusedShare = safeTotal > 0 ? Math.min(100, Math.max(0, (safeCached / safeTotal) * 100)) : 0;
       const freshShare = 100 - reusedShare;
 
       col.classList.toggle('compacted-bar', Boolean(s.compacted));
       col.classList.toggle('switch-bar', Boolean(s.modelSwitched));
       const turnStr = String(s.turnNum);
       if (col.dataset.turn !== turnStr) col.dataset.turn = turnStr;
-      const label = `Reply ${s.turnNum}: ${fmtExact(s.totalContext)} tokens, ${s.cacheHitPct}% reused`;
+      const hitNum = Number(s.cacheHitPct);
+      const safeHit = Number.isFinite(hitNum) ? hitNum : 0;
+      const label = `Reply ${s.turnNum}: ${fmtExact(safeTotal)} tokens, ${safeHit}% reused`;
       if (col.getAttribute('aria-label') !== label) col.setAttribute('aria-label', label);
 
       const { markersEl, compactedDot, switchDot, stackEl, reusedEl, freshEl } = parts;
@@ -681,9 +725,15 @@
 
       const thresholds = chartGuides?.resolveGuideThresholds?.(snap) || null;
       const layout = chartGuides?.computeChartLayout?.(chartSteps, thresholds) || null;
-      const scaleMax = layout
-        ? layout.scaleMax
-        : niceScaleMax(Math.max(...chartSteps.map((s) => s.totalContext), 1));
+      const rawFallbackMax = Math.max(
+        ...chartSteps.map((s) => {
+          const t = Number(s?.totalContext);
+          return Number.isFinite(t) && t > 0 ? t : 0;
+        }),
+        1
+      );
+      const rawScaleMax = layout ? layout.scaleMax : niceScaleMax(rawFallbackMax);
+      const scaleMax = Number.isFinite(rawScaleMax) && rawScaleMax > 0 ? rawScaleMax : 1;
       yMaxEl.textContent = fmtGuideTokens(scaleMax);
       yMidEl.textContent = fmtGuideTokens(scaleMax / 2);
 
@@ -929,11 +979,10 @@
         setLinkedBar(null);
         clearStepHighlights();
         blurDashboardFocus();
+        headsUp?.clearHeadsUpBanner?.(doc);
+        changeNote?.clearChangeNote?.(doc);
         if (!nextConvId) {
-          renderedConvId = '';
           clearDynamicLists();
-        } else {
-          renderedConvId = nextConvId;
         }
         if (snap.reason === 'unreadable') {
           emptyCard.classList.add('is-error');
@@ -974,21 +1023,16 @@
             emptyDetail.classList.add('hidden');
           }
         }
+        renderedConvId = nextConvId || '';
         return;
       }
 
-      renderedConvId = nextConvId;
-      emptyCard.classList.remove('is-error');
-      emptyCard.classList.add('hidden');
-      if (emptyDetail) {
-        emptyDetail.textContent = '';
-        emptyDetail.classList.add('hidden');
-      }
-      $('dashboard').classList.remove('hidden');
-
       $('model-badge').textContent = snap.modelLabel || snap.model || 'Model';
 
-      calmSummary?.renderSummaryCard?.(doc, snap);
+      const hasLearnedHeadsUp = Boolean(headsUp?.isLearnedHeadsUpActive?.(snap));
+      calmSummary?.renderSummaryCard?.(doc, snap, hasLearnedHeadsUp);
+      headsUp?.renderHeadsUpBanner?.(doc, snap);
+      changeNote?.renderChangeNote?.(doc, snap);
       renderFreshness();
 
       reconcilingDom = true;
@@ -999,8 +1043,17 @@
         reconcilingDom = false;
       }
 
+      emptyCard.classList.remove('is-error');
+      emptyCard.classList.add('hidden');
+      if (emptyDetail) {
+        emptyDetail.textContent = '';
+        emptyDetail.classList.add('hidden');
+      }
+      $('dashboard').classList.remove('hidden');
+
       restoreFocusIfNeeded(prevFocusDesc);
       syncActiveTooltip();
+      renderedConvId = nextConvId;
     }
 
     function render(snap) {
@@ -1020,12 +1073,12 @@
         applySnapshotRender(snap, nextConvId);
       } catch (err) {
         if (convSwitched || !prevLastSnap) {
-          resetConversationState();
+          resetConversationState(true);
         } else {
           try {
             applySnapshotRender(prevLastSnap, prevConvId);
           } catch {
-            resetConversationState();
+            resetConversationState(true);
           }
         }
         throw err;
@@ -1063,13 +1116,15 @@
           Boolean(renderedConvId && convId !== renderedConvId);
         activeConv = convId;
         etag = '';
+        lastOk = 0;
+        consecutiveErrors = 0;
+        lastErr = '';
         repliesOpen = true;
         showAllSteps = false;
         clearT(copyTimer);
         copyTimer = 0;
         if (convChanged) {
-          resetConversationState();
-          renderedConvId = convId;
+          resetConversationState(true);
         }
         restoreConvIdLabel();
       }
