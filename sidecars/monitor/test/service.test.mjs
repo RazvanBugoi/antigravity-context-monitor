@@ -33,7 +33,7 @@ function makeTempDir() {
 
 test('readPluginVersion and static/page handlers interpolate version and enforce no-store caching', () => {
   const version = readPluginVersion(MONITOR_DIR);
-  assert.equal(version, '1.2.0');
+  assert.equal(version, '1.3.0');
 
   const svc = createMonitorService({
     baseDir: MONITOR_DIR,

@@ -1,6 +1,6 @@
 # Context Monitor for Antigravity
 
-A lightweight, read-only Antigravity sidecar plugin that tracks **context window utilization** and **prompt-cache hit rates** in real time for whichever conversation you are currently viewing.
+A lightweight, read-only Antigravity sidecar plugin that gives you a calm, plain-English view of **chat space**, **fast-memory warmth**, **why sudden changes happened**, and **learned auto-compaction warnings** in real time for whichever conversation you are currently viewing.
 
 <p align="center">
   <img src="assets/screenshot-dark.png" alt="Context Monitor side pane — Dark Theme" width="340" />
@@ -10,13 +10,12 @@ A lightweight, read-only Antigravity sidecar plugin that tracks **context window
 
 ## Features
 
-- **Active context meter & headroom:** live token count, context window fill percentage, remaining tokens and estimated steps left, step-to-step token delta, and automatic compaction detection (with inferred-window note).
-- **Prompt-cache hit tracking:** last-step and cumulative session cache hit percentages, warm-cache average (excluding the cold first turn), inline green/blue `cached` vs. `fresh` swatches, and interactive hover/focus popovers on split bars.
-- **Model-aware cache freshness timer:** tracks elapsed time since the last model response (5-minute TTL countdown for Claude models, hot/warm/cold freshness window for Gemini implicit caching, and OpenAI / generic fallbacks), plus session output, media, and aggregated subagent token counts (`invoke_subagent`).
-- **Interactive trend chart & rich tooltips:** stacked cached vs. fresh (uncached) token bar chart with nice-step Y-axis ticks, dashed gridlines, compaction & model-switch bar markers, click-to-jump step linking, and instant viewport-clamped tooltips showing exact token counts, model used, step delta, tools, returns, heavy payloads, and media.
-- **Readable step log & spike attribution:** accurate step counters with a **Show all** toggle, color-coded `Step Δ` spikes, mid-conversation model-switch badges, heaviest incoming tool-return payload sizes (e.g. `read_file 45 KB`), and wrapping chips for tools, returns, and media parsed from local `transcript.jsonl` records.
-- **Responsive side-pane layout & theme sync:** container queries adapt cleanly down to narrow sidebars (`<330px`) with automatic light/dark theme sync, clickable conversation ID copy, and AA-compliant contrast.
-- **Zero dependencies, fast incremental reads & 100% local:** pure Node.js ESM + plain HTML/CSS/JS with incremental byte-offset parsing (`O(new bytes)` on long sessions). Makes no external network calls — it only reads local `transcript.jsonl` files under `~/.gemini/*/brain/` and queries conversation titles via `agentapi`.
+- **Unified calm summary (`Chat space` & `Fast memory`):** leads with plain-English fullness tiers (`Plenty of room`, `Past halfway`, `Getting full`, `Getting close to compact`, `Nearly full`), a full-window progress bar, remaining headroom and estimated replies left, plus model-family fast-memory warmth (live countdown for Claude, cooling windows for Gemini, OpenAI, and others, Turn 1 `First reply` state, reuse summary, and compact session output, media, and helper totals).
+- **Early `75%` auto-compaction heads-up & learned chart guides:** a fast, capped, strictly read-only startup scan plus live session tracking learns each model's observed auto-compaction mark as the median pre-compaction context size across genuine automatic compactions (excluding manual `/compact`, mid-chat model switches, and browser checkpoints, without guessing unpublished thresholds). Renders an always-on amber **Getting heavy** guide (`160k` / `70%` starter -> `75%` of observed auto-compact), a conditional coral/red **Auto-compact (observed)** guide, and a calm early heads-up banner with `/compact` vs. fresh-chat guidance once learned models reach `75%`.
+- **Conditional `"Why it changed"` notes:** shows a single quiet explanation only on unusual turns — manual `/compact` vs. automatic compaction, mid-chat model switch, fast-memory cooldown pause, or large media, parallel-batch, tool-output, or prompt jumps — and stays hidden during steady turns.
+- **Honest readings & steady live updates:** distinguishes unreadable conversation logs from brand-new empty chats, attributes parallel actions honestly when multiple distinct tools return together, aggregates nested subagents and swarm workers (`invoke_subagent`, `manage_subagents`, `.system_generated` helpers) without double-counting, and keeps keyboard focus and open hover popovers steady in place across live polls.
+- **`How the chat grew` chart & collapsible `Recent replies`:** stacked `Reused` vs. `New` token bars with click-to-jump step highlights, `Hide`/`Show` and `Show all` toggles, plain-English deltas, model-switch and compaction badges, and viewport-clamped hover/focus tooltips.
+- **Responsive WCAG AA themes, zero dependencies & 100% local:** container queries adapt cleanly down to narrow sidebars (`<330px`, `330–419px`, `420px+`) with automatic light/dark theme sync and `prefers-reduced-motion` support. Pure Node.js ESM + plain HTML/CSS/JS with incremental byte-offset reads (`O(new bytes)`), zero external dependencies, and zero network calls — reading only local `transcript.jsonl` files under `~/.gemini/*/brain/` and querying conversation titles via `agentapi`.
 
 ## Requirements
 
@@ -125,7 +124,7 @@ Pull the latest changes directly inside the plugin folder:
 
 ## How It Works
 
-The plugin registers a single read-only sidecar ([`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs) + [`sidecars/monitor/parser.mjs`](sidecars/monitor/parser.mjs)) exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript file's `mtime`, size, inode, and any subagent transcripts, using incremental byte-offset reads so idle polling is near-zero overhead.
+The plugin registers a single read-only sidecar ([`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs), [`sidecars/monitor/service.mjs`](sidecars/monitor/service.mjs), [`sidecars/monitor/parser.mjs`](sidecars/monitor/parser.mjs), and [`sidecars/monitor/compaction-learner.mjs`](sidecars/monitor/compaction-learner.mjs)) exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript file's `mtime`, size, inode, helper transcripts, and learned compaction-guide state, using incremental byte-offset reads so idle polling is near-zero overhead.
 
 ## License
 
