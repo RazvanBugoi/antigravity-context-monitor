@@ -9,12 +9,14 @@ import { promises as fsPromisesDefault } from 'node:fs';
 import { join } from 'node:path';
 import {
   ID_RE,
+  advancePlannerCompactionState,
   discoverDiskHelpers,
   isBrowserCheckpointRecord,
   isCompactionDrop,
   isManualCompactInput,
   isMissingFsError,
   isPlannerResponseRecord,
+  positiveIntOr,
 } from './parser.mjs';
 
 export { isBrowserCheckpointRecord, isManualCompactInput };
@@ -26,9 +28,15 @@ const DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_BRAIN_DIRS = 500;
 const READ_CHUNK_BYTES = 64 * 1024;
 
-function positiveIntOr(value, fallback) {
-  const num = Number(value);
-  return Number.isFinite(num) && num >= 1 ? Math.floor(num) : fallback;
+function toFiniteNumber(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
 }
 
 function normalizeModelKey(model) {
@@ -49,8 +57,8 @@ function normalizeConvId(convId) {
 export function computeMedian(values) {
   if (!Array.isArray(values) || values.length === 0) return null;
   const sorted = values
-    .map((v) => Number(v))
-    .filter((v) => Number.isFinite(v))
+    .map(toFiniteNumber)
+    .filter((v) => v !== null)
     .sort((a, b) => a - b);
   if (sorted.length === 0) return null;
   const mid = Math.floor(sorted.length / 2);
@@ -68,10 +76,10 @@ export function computeMedian(values) {
  */
 export function isGenuineAutoCompaction(event) {
   if (!event || typeof event !== 'object') return false;
-  const preTokens = Number(event.preTokens ?? event.prevTotalContext ?? 0);
-  const postTokens = Number(event.postTokens ?? event.totalContext ?? 0);
-  if (!Number.isFinite(preTokens) || !Number.isFinite(postTokens)) return false;
-  if (!(postTokens > 0 && isCompactionDrop(preTokens, postTokens))) return false;
+  const preTokens = toFiniteNumber(event.preTokens ?? event.prevTotalContext ?? 0);
+  const postTokens = toFiniteNumber(event.postTokens ?? event.totalContext ?? 0);
+  if (preTokens === null || postTokens === null) return false;
+  if (!isCompactionDrop(preTokens, postTokens)) return false;
 
   const prevModel = normalizeModelKey(event.prevModel);
   const stepModel = normalizeModelKey(event.model ?? event.stepModel);
@@ -95,17 +103,15 @@ export function computeCompactionGuide({
   contextWindow = 0,
   scanState = 'ready',
 } = {}) {
-  const validCount =
-    Number.isFinite(Number(sampleCount)) && Number(sampleCount) > 0
-      ? Math.floor(Number(sampleCount))
-      : 0;
+  const parsedCount = toFiniteNumber(sampleCount);
+  const flooredCount = parsedCount !== null ? Math.floor(parsedCount) : 0;
+  const validCount = flooredCount >= 1 ? flooredCount : 0;
+
+  const parsedObserved = validCount > 0 ? toFiniteNumber(observedCompactTokens) : null;
+  const roundedObserved = parsedObserved !== null ? Math.round(parsedObserved) : null;
   const validObserved =
-    validCount > 0 &&
-    observedCompactTokens !== null &&
-    Number.isFinite(Number(observedCompactTokens)) &&
-    Number(observedCompactTokens) > 0
-      ? Math.round(Number(observedCompactTokens))
-      : null;
+    roundedObserved !== null && roundedObserved > 0 ? roundedObserved : null;
+
   const finalCount = validObserved !== null ? validCount : 0;
   const safeScanState =
     scanState === 'scanning' || scanState === 'ready' || scanState === 'error'
@@ -118,8 +124,8 @@ export function computeCompactionGuide({
     heavyAt = Math.round(validObserved * 0.75);
     heavyBasis = 'learned';
   } else {
-    const win = Number(contextWindow);
-    if (Number.isFinite(win) && win > 0) {
+    const win = toFiniteNumber(contextWindow);
+    if (win !== null && win > 0) {
       const seventyPct = Math.round(win * 0.7);
       if (seventyPct < DEFAULT_HEAVY_AT) {
         heavyAt = seventyPct;
@@ -156,15 +162,21 @@ function consumeCompleteLines(combinedBuf, onLine) {
 
 /**
  * Stream a transcript JSONL file in async 64 KB chunks and extract candidate + genuine auto-compactions.
- * Strictly read-only; unreadable or oversized files are skipped without throwing.
+ * Strictly read-only; unreadable, oversized, or prefix-truncated files are excluded without throwing.
  *
  * @param {string} filePath
  * @param {{ maxFileBytes?: number, maxReadBytes?: number, chunkBytes?: number, fsPromises?: object }} [options]
- * @returns {Promise<{ events: object[], genuineEvents: object[], isBrowserHelper: boolean, bytesRead: number, unreadable?: boolean, errorCode?: string, skippedOversized?: boolean }>}
+ * @returns {Promise<{ events: object[], genuineEvents: object[], isBrowserHelper: boolean, bytesRead: number, truncated: boolean, unreadable?: boolean, errorCode?: string, skippedOversized?: boolean }>}
  */
 export async function scanTranscriptForCompactions(filePath, options = {}) {
   if (!filePath) {
-    return { events: [], genuineEvents: [], isBrowserHelper: false, bytesRead: 0 };
+    return {
+      events: [],
+      genuineEvents: [],
+      isBrowserHelper: false,
+      bytesRead: 0,
+      truncated: false,
+    };
   }
 
   const maxFileBytes = positiveIntOr(options?.maxFileBytes, DEFAULT_MAX_FILE_BYTES);
@@ -174,10 +186,13 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
     ? { ...fsPromisesDefault, ...options.fsPromises }
     : fsPromisesDefault;
 
-  let latestModel = '';
-  let prevTotalContext = 0;
-  let pendingManualCompact = false;
-  let pendingBrowserCheckpoint = false;
+  const state = {
+    latestModel: '',
+    prevContextModel: '',
+    prevTotalContext: 0,
+    pendingManualCompact: false,
+    pendingBrowserCheckpoint: false,
+  };
   let isBrowserHelper = false;
   const events = [];
 
@@ -192,13 +207,13 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
     }
 
     if (obj.type === 'USER_INPUT') {
-      if (isManualCompactInput(obj)) pendingManualCompact = true;
+      if (isManualCompactInput(obj)) state.pendingManualCompact = true;
       return;
     }
 
     if (obj.type === 'CHECKPOINT') {
       if (isBrowserCheckpointRecord(obj)) {
-        pendingBrowserCheckpoint = true;
+        state.pendingBrowserCheckpoint = true;
         isBrowserHelper = true;
       }
       return;
@@ -206,36 +221,15 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
 
     if (!isPlannerResponseRecord(obj)) return;
 
-    const fresh = Number(obj.input_tokens) || 0;
-    const cachedTok = Number(obj.cache_read_tokens) || 0;
-    const outTok = Number(obj.output_tokens) || 0;
-    const totalContext = fresh + cachedTok;
-    if (totalContext === 0 && outTok === 0) return;
-
-    const prevModel = latestModel;
-    const stepModel = obj.model ? String(obj.model) : prevModel || '';
-    const modelSwitched = Boolean(prevModel && stepModel && stepModel !== prevModel);
-    if (stepModel) latestModel = stepModel;
-
-    if (isCompactionDrop(prevTotalContext, totalContext)) {
-      events.push({
-        prevModel,
-        model: stepModel,
-        modelSwitched,
-        preTokens: prevTotalContext,
-        postTokens: totalContext,
-        manualCompact: pendingManualCompact,
-        browserCheckpoint: pendingBrowserCheckpoint,
-      });
+    const step = advancePlannerCompactionState(state, obj);
+    if (step?.event) {
+      events.push(step.event);
     }
-
-    prevTotalContext = totalContext;
-    pendingManualCompact = false;
-    pendingBrowserCheckpoint = false;
   };
 
   let handle = null;
   let offset = 0;
+  let fileSize = 0;
   try {
     handle = await fsPromises.open(filePath, 'r');
     const st = await handle.stat();
@@ -245,16 +239,19 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
         genuineEvents: [],
         isBrowserHelper: false,
         bytesRead: 0,
+        truncated: false,
         unreadable: true,
         errorCode: st.isDirectory() ? 'EISDIR' : 'EINVAL',
       };
     }
+    fileSize = st.size;
     if (st.size > maxFileBytes) {
       return {
         events: [],
         genuineEvents: [],
         isBrowserHelper: false,
         bytesRead: 0,
+        truncated: false,
         skippedOversized: true,
       };
     }
@@ -283,6 +280,7 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
       genuineEvents: [],
       isBrowserHelper: false,
       bytesRead: offset,
+      truncated: false,
       unreadable: true,
       errorCode: err?.code || 'EIO',
     };
@@ -296,12 +294,15 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
     }
   }
 
-  const genuineEvents = isBrowserHelper ? [] : events.filter(isGenuineAutoCompaction);
+  const truncated = offset < fileSize;
+  const genuineEvents =
+    isBrowserHelper || truncated ? [] : events.filter(isGenuineAutoCompaction);
   return {
     events,
     genuineEvents,
     isBrowserHelper,
     bytesRead: offset,
+    truncated,
   };
 }
 
@@ -436,7 +437,7 @@ export function createCompactionLearner(options = {}) {
         try {
           entries = await fsPromises.readdir(brainRoot);
         } catch (err) {
-          if (isMissingFsError(err)) continue;
+          if (isMissingFsError(err) || err?.code === 'EACCES' || err?.code === 'EPERM') continue;
           throw err;
         }
         for (const name of entries) {
@@ -502,7 +503,12 @@ export function createCompactionLearner(options = {}) {
           fsPromises,
         });
         totalBytesRead += res.bytesRead;
-        if (!res.unreadable && !res.isBrowserHelper && res.genuineEvents.length > 0) {
+        if (
+          !res.unreadable &&
+          !res.truncated &&
+          !res.isBrowserHelper &&
+          res.genuineEvents.length > 0
+        ) {
           applyTranscriptEvents(candidate.convId, res.genuineEvents, {
             isBrowserHelper: false,
             isLive: false,

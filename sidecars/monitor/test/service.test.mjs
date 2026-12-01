@@ -77,7 +77,7 @@ test('findAppDataDirs resolves ANTIGRAVITY_EXECUTABLE_DATA_DIR and geminiRoot cl
   }
 });
 
-test('handleContext handles invalid/default conversationId, missing transcript, and readable empty chat', () => {
+test('handleContext handles invalid/default conversationId, missing transcript, and readable empty chat', async () => {
   const dir = makeTempDir();
   try {
     const convId = '11111111-1111-1111-1111-111111111111';
@@ -97,9 +97,11 @@ test('handleContext handles invalid/default conversationId, missing transcript, 
     assert.equal(noConv.hasData, false);
     assert.equal(noConv.conversationId, null);
     assert.equal(noConv.reason, 'no_conversation');
+    assert.equal(noConv.compactionGuide, null);
 
     const badConv = svc.handleContext({ conversationId: 'not-a-uuid' });
     assert.equal(badConv.reason, 'no_conversation');
+    assert.equal(badConv.compactionGuide, null);
 
     // Uses getDefaultConversationId fallback -> missing transcript
     defaultConv = convId;
@@ -107,6 +109,7 @@ test('handleContext handles invalid/default conversationId, missing transcript, 
     assert.equal(waitingMissing.hasData, false);
     assert.equal(waitingMissing.conversationId, convId);
     assert.equal(waitingMissing.reason, 'waiting_for_transcript');
+    assert.equal(waitingMissing.compactionGuide, null);
     assert.equal(waitingMissing.title, 'Starter Chat');
     assert.ok(waitingMissing.etag);
 
@@ -132,8 +135,34 @@ test('handleContext handles invalid/default conversationId, missing transcript, 
     assert.equal(waitingTurn.hasData, false);
     assert.equal(waitingTurn.modelSteps, 0);
     assert.equal(waitingTurn.reason, 'waiting_for_first_turn');
+    assert.equal(waitingTurn.compactionGuide, null);
+    assert.equal(waitingTurn.compactionEvents, undefined);
+    assert.equal(waitingTurn.isBrowserHelper, undefined);
     assert.ok(waitingTurn.etag);
     assert.notEqual(waitingTurn.etag, waitingMissing.etag);
+
+    // Null-safe ETag short-circuits on waiting_for_first_turn across scan completion
+    await svc.whenScanReady();
+    assert.deepEqual(svc.handleContext({ conversationId: convId, etag: waitingTurn.etag }), {
+      unchanged: true,
+      etag: waitingTurn.etag,
+    });
+
+    // First real reply transitions compactionGuide from null to frozen guide and invalidates ETag
+    appendFileSync(
+      tPath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+    const firstData = svc.handleContext({ conversationId: convId, etag: waitingTurn.etag });
+    assert.equal(firstData.hasData, true);
+    assert.equal(Object.isFrozen(firstData.compactionGuide), true);
+    assert.notEqual(firstData.etag, waitingTurn.etag);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -161,6 +190,7 @@ test('handleContext reports unreadable logs/directories honestly (EISDIR + chmod
     assert.equal(dirRes.hasData, false);
     assert.equal(dirRes.reason, 'unreadable');
     assert.equal(dirRes.errorCode, 'EISDIR');
+    assert.equal(dirRes.compactionGuide, null);
     assert.equal(dirRes.etag, undefined);
 
     // 2. Readable transcript -> cached ETag -> chmod 000 on file -> unreadable -> chmod 644 -> recovers
@@ -193,6 +223,7 @@ test('handleContext reports unreadable logs/directories honestly (EISDIR + chmod
       assert.equal(blockedFile.hasData, false);
       assert.equal(blockedFile.reason, 'unreadable');
       assert.equal(blockedFile.errorCode, 'EACCES');
+      assert.equal(blockedFile.compactionGuide, null);
 
       chmodSync(tPath, 0o644);
       const recoveredFile = svc.handleContext({ conversationId: permConvId });
@@ -210,6 +241,7 @@ test('handleContext reports unreadable logs/directories honestly (EISDIR + chmod
       assert.equal(blockedDir.hasData, false);
       assert.equal(blockedDir.reason, 'unreadable');
       assert.equal(blockedDir.errorCode, 'EACCES');
+      assert.equal(blockedDir.compactionGuide, null);
 
       chmodSync(logsDir, 0o755);
       const recoveredDir = svc.handleContext({ conversationId: permConvId });
@@ -488,6 +520,7 @@ test('hasBrainDir retains EACCES appData dirs and service reports unreadable emp
       assert.equal(restrictedRes.hasData, false);
       assert.equal(restrictedRes.reason, 'unreadable');
       assert.equal(restrictedRes.errorCode, 'EACCES');
+      assert.equal(restrictedRes.compactionGuide, null);
       await svcRestricted.whenScanReady();
     }
 
@@ -587,6 +620,406 @@ test('hasBrainDir retains EACCES appData dirs and service reports unreadable emp
     assert.notEqual(snap2.etag, snap1.etag);
     const roleItem2 = snap2.subagents.items.find((it) => it.id === helperRoleId);
     assert.equal(roleItem2.role, 'Backfilled Researcher');
+  } finally {
+    for (const [p, mode] of protectedPaths) {
+      try {
+        chmodSync(p, mode);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleContext exposes steps[].manualCompact, forwards maxHelpers cleanly, and keeps 64-helper cache warm', async () => {
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    const convId = 'aaaaaaaa-2222-2222-2222-000000000001';
+    const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 200_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({ type: 'USER_INPUT', content: '/compact' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 50_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({ type: 'USER_INPUT', content: '/compact' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 60_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 250_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 55_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+      ].join('\n') + '\n'
+    );
+
+    // 4 helpers in swarm.json + 64 subagents in another chat to test maxHelpers forwarding & cache size
+    const sysDir = join(appData, 'brain', convId, '.system_generated');
+    const workerIds = [1, 2, 3, 4].map(
+      (n) => `bbbbbbbb-2222-2222-2222-${String(n).padStart(12, '0')}`
+    );
+    writeFileSync(
+      join(sysDir, 'swarm.json'),
+      JSON.stringify({
+        workers: workerIds.map((id, idx) => ({ workerConversationId: id, name: `W${idx + 1}` })),
+      })
+    );
+
+    const sharedHelperCache = new Map();
+    const svcMax2 = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      diskHelperCache: sharedHelperCache,
+      maxHelpers: 2,
+      getTitle: () => 'Manual Compact & MaxHelpers',
+    });
+    const svcMax4 = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      diskHelperCache: sharedHelperCache,
+      maxHelpers: 4,
+      getTitle: () => 'Manual Compact & MaxHelpers',
+    });
+    await Promise.all([svcMax2.whenScanReady(), svcMax4.whenScanReady()]);
+
+    const snap2 = svcMax2.handleContext({ conversationId: convId });
+    assert.equal(snap2.hasData, true);
+    assert.equal(snap2.compactionEvents, undefined);
+    assert.equal(snap2.isBrowserHelper, undefined);
+    assert.deepEqual(
+      snap2.steps.map((s) => s.manualCompact),
+      [false, true, false, false, false]
+    );
+    assert.deepEqual(
+      snap2.steps.map((s) => s.compacted),
+      [false, true, false, false, true]
+    );
+    assert.equal(snap2.subagents.count, 2);
+    assert.equal(snap2.subagents.truncated, true);
+
+    // Distinct maxHelpers on shared diskHelperCache must NOT serve stale 2-helper slice
+    const snap4 = svcMax4.handleContext({ conversationId: convId });
+    assert.equal(snap4.subagents.count, 4);
+    assert.equal(snap4.subagents.truncated, false);
+
+    // 64 helpers steady polling hits cache with 0 readdirSync and 0 readFileSync calls
+    const bigRootId = 'cccccccc-2222-2222-2222-000000000001';
+    const bigLogs = join(appData, 'brain', bigRootId, '.system_generated', 'logs');
+    const bigSubDir = join(appData, 'brain', bigRootId, '.system_generated', 'subagents');
+    mkdirSync(bigLogs, { recursive: true });
+    mkdirSync(bigSubDir, { recursive: true });
+    writeFileSync(
+      join(bigLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 5_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+    for (let i = 1; i <= 64; i += 1) {
+      const hid = `dddddddd-2222-2222-2222-${String(i).padStart(12, '0')}`;
+      writeFileSync(join(bigSubDir, `${hid}.json`), JSON.stringify({ conversationId: hid, role: `R${i}` }));
+      mkdirSync(join(appData, 'brain', hid, '.system_generated', 'logs'), { recursive: true });
+      for (const sub of ['subagents', 'swarm', 'workers', 'team']) {
+        mkdirSync(join(appData, 'brain', hid, '.system_generated', sub), { recursive: true });
+      }
+    }
+
+    const diskCache64 = new Map();
+    let readdirCount = 0;
+    let readFileCount = 0;
+    const svc64 = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      diskHelperCache: diskCache64,
+      getTitle: () => '64 Helpers',
+      helperFsOps: {
+        statSync,
+        readdirSync: (p) => {
+          readdirCount += 1;
+          return readdirSync(p);
+        },
+        readFileSync: (p, enc) => {
+          readFileCount += 1;
+          return readFileSync(p, enc);
+        },
+      },
+    });
+    await svc64.whenScanReady();
+
+    readdirCount = 0;
+    readFileCount = 0;
+    const bigPoll1 = svc64.handleContext({ conversationId: bigRootId });
+    assert.equal(bigPoll1.subagents.count, 64);
+    assert.ok(diskCache64.size > 256, `Expected > 256 cache entries, got ${diskCache64.size}`);
+    assert.ok(readdirCount > 0);
+    assert.ok(readFileCount > 0);
+
+    readdirCount = 0;
+    readFileCount = 0;
+    const bigPoll2 = svc64.handleContext({ conversationId: bigRootId });
+    assert.equal(bigPoll2.subagents.count, 64);
+    assert.equal(readdirCount, 0);
+    assert.equal(readFileCount, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleContext covers EACCES sibling brain root, markHelpers eviction, live exclusions, and 0-obs / sampleCount-only ETag invalidations', async () => {
+  const dir = makeTempDir();
+  const protectedPaths = [];
+  try {
+    const writeConv = (root, id, records) => {
+      const logs = join(root, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      const file = join(logs, 'transcript.jsonl');
+      writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      return file;
+    };
+
+    // 1. EACCES brain/ dir + readable sibling root -> sibling scans to 'ready' while restricted retains EACCES
+    if (CAN_TEST_CHMOD) {
+      const restrictedRoot = join(dir, 'restricted-app');
+      const siblingRoot = join(dir, 'sibling-app');
+      const restrictedBrain = join(restrictedRoot, 'brain');
+      const restrictedConv = 'eeeeeeee-0000-0000-0000-000000000001';
+      const siblingPeer = 'eeeeeeee-0000-0000-0000-000000000002';
+      const siblingActive = 'eeeeeeee-0000-0000-0000-000000000003';
+
+      mkdirSync(join(restrictedBrain, restrictedConv, '.system_generated', 'logs'), { recursive: true });
+      chmodSync(restrictedBrain, 0o000);
+      protectedPaths.push([restrictedBrain, 0o755]);
+
+      writeConv(siblingRoot, siblingPeer, [
+        { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 280_000, cache_read_tokens: 0, output_tokens: 50 },
+        { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 50 },
+      ]);
+      writeConv(siblingRoot, siblingActive, [
+        { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 50 },
+      ]);
+
+      const svcMulti = createMonitorService({
+        baseDir: MONITOR_DIR,
+        appDataDirs: [restrictedRoot, siblingRoot],
+        getTitle: () => 'Multi Root',
+      });
+      await svcMulti.whenScanReady();
+
+      const sibRes = svcMulti.handleContext({ conversationId: siblingActive });
+      assert.equal(sibRes.hasData, true);
+      assert.deepEqual(sibRes.compactionGuide, {
+        observedCompactTokens: 280_000,
+        sampleCount: 1,
+        heavyAt: 210_000,
+        heavyBasis: 'learned',
+        scanState: 'ready',
+      });
+
+      const blockedRes = svcMulti.handleContext({ conversationId: restrictedConv });
+      assert.equal(blockedRes.hasData, false);
+      assert.equal(blockedRes.reason, 'unreadable');
+      assert.equal(blockedRes.errorCode, 'EACCES');
+      assert.equal(blockedRes.compactionGuide, null);
+    }
+
+    // 2. 'scanning' -> 'ready' ETag invalidation with 0 observations + markHelpers eviction + live exclusions
+    const appData = join(dir, 'main-app');
+    const parentId = 'ffffffff-1111-1111-1111-000000000001';
+    const orphanHelperId = 'ffffffff-1111-1111-1111-000000000002';
+    const liveBrowserId = 'ffffffff-1111-1111-1111-000000000003';
+    const liveSwitchId = 'ffffffff-1111-1111-1111-000000000004';
+
+    // Service A: 0 observations -> verify 'scanning' -> 'ready' still invalidates ETag!
+    const zeroObsRoot = join(dir, 'zero-obs-app');
+    const zeroChatId = 'ffffffff-2222-2222-2222-000000000001';
+    writeConv(zeroObsRoot, zeroChatId, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    const svcZeroObs = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [zeroObsRoot],
+      getTitle: () => 'Zero Obs',
+    });
+    const snapZeroScan = svcZeroObs.handleContext({ conversationId: zeroChatId });
+    assert.equal(snapZeroScan.compactionGuide.scanState, 'scanning');
+    assert.equal(snapZeroScan.compactionGuide.sampleCount, 0);
+    await svcZeroObs.whenScanReady();
+    const snapZeroReady = svcZeroObs.handleContext({
+      conversationId: zeroChatId,
+      etag: snapZeroScan.etag,
+    });
+    assert.equal(snapZeroReady.unchanged, undefined);
+    assert.notEqual(snapZeroReady.etag, snapZeroScan.etag);
+    assert.equal(snapZeroReady.compactionGuide.scanState, 'ready');
+    assert.equal(snapZeroReady.compactionGuide.sampleCount, 0);
+
+    // Service B: Transcript-only invoke_subagent helper (no .system_generated/*.json) is evicted by markHelpers on parent poll
+    writeConv(appData, orphanHelperId, [
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 185_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 45_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    writeConv(appData, parentId, [
+      {
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+        tool_calls: [{ name: 'invoke_subagent', args: { Role: 'Orphan Worker' } }],
+      },
+      {
+        type: 'GENERIC',
+        source: 'MODEL',
+        content: `Created the following subagent:\n{"conversationId":"${orphanHelperId}"}`,
+      },
+    ]);
+
+    const svc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      getTitle: () => 'Eviction & Live Exclusions',
+    });
+    await svc.whenScanReady();
+
+    // Parent poll discovers orphanHelperId via invoke_subagent and evicts its observation via markHelpers()
+    const parentSnap = svc.handleContext({ conversationId: parentId });
+    assert.equal(parentSnap.subagents.count, 1);
+    assert.equal(parentSnap.compactionGuide.sampleCount, 0);
+    assert.equal(parentSnap.compactionGuide.observedCompactTokens, null);
+
+    // Live isBrowserHelper exclusion after an intermediate step
+    const browserPath = writeConv(appData, liveBrowserId, [
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 180_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    const live1 = svc.handleContext({ conversationId: liveBrowserId });
+    assert.equal(live1.compactionGuide.sampleCount, 1);
+    assert.equal(live1.compactionGuide.observedCompactTokens, 180_000);
+
+    // Intermediate normal step keeps sampleCount = 1
+    appendFileSync(
+      browserPath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 50_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+    const live2 = svc.handleContext({ conversationId: liveBrowserId, etag: live1.etag });
+    assert.equal(live2.compactionGuide.sampleCount, 1);
+
+    // Trailing Browser Session Checkpoint flips isBrowserHelper = true and evicts liveBrowserId
+    appendFileSync(
+      browserPath,
+      JSON.stringify({
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        content: '# Browser Session Checkpoint\nSnapshot',
+      }) + '\n'
+    );
+    const live3 = svc.handleContext({ conversationId: liveBrowserId, etag: live2.etag });
+    assert.notEqual(live3.etag, live2.etag);
+    assert.equal(live3.isBrowserHelper, undefined);
+    assert.equal(live3.compactionGuide.sampleCount, 0);
+    assert.equal(live3.compactionGuide.observedCompactTokens, null);
+
+    // Live mid-chat model-switch drop exclusion through parser.mjs -> service.mjs
+    writeConv(appData, liveSwitchId, [
+      { type: 'PLANNER_RESPONSE', model: 'gpt-5-codex', input_tokens: 220_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    const switchSnap = svc.handleContext({ conversationId: liveSwitchId });
+    assert.equal(switchSnap.compactionGuide.sampleCount, 0);
+    assert.equal(switchSnap.compactionGuide.observedCompactTokens, null);
+
+    // 3. sampleCount-only ETag invalidation with unchanged median ([300k, 320k] -> add 310k -> median stays 310k, sampleCount 2 -> 3)
+    const sampleRoot = join(dir, 'sample-count-app');
+    const s1 = '12340000-0000-0000-0000-000000000001';
+    const s2 = '12340000-0000-0000-0000-000000000002';
+    const chatA = '12340000-0000-0000-0000-000000000003';
+    const chatB = '12340000-0000-0000-0000-000000000004';
+
+    writeConv(sampleRoot, s1, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    writeConv(sampleRoot, s2, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 320_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    writeConv(sampleRoot, chatA, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 90_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    const chatBPath = writeConv(sampleRoot, chatB, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 310_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+
+    const svcCount = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [sampleRoot],
+      getTitle: () => 'Sample Count ETag',
+    });
+    await svcCount.whenScanReady();
+
+    const snapA1 = svcCount.handleContext({ conversationId: chatA });
+    assert.equal(snapA1.compactionGuide.observedCompactTokens, 310_000);
+    assert.equal(snapA1.compactionGuide.sampleCount, 2);
+
+    // Chat B compacts at 310k -> median remains 310k, sampleCount bumps 2 -> 3
+    appendFileSync(
+      chatBPath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 60_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+    const snapB = svcCount.handleContext({ conversationId: chatB });
+    assert.equal(snapB.compactionGuide.observedCompactTokens, 310_000);
+    assert.equal(snapB.compactionGuide.sampleCount, 3);
+
+    // Re-poll unchanged chat A with snapA1.etag -> must invalidate ETag and return sampleCount: 3
+    const snapA2 = svcCount.handleContext({ conversationId: chatA, etag: snapA1.etag });
+    assert.equal(snapA2.unchanged, undefined);
+    assert.notEqual(snapA2.etag, snapA1.etag);
+    assert.equal(snapA2.compactionGuide.observedCompactTokens, 310_000);
+    assert.equal(snapA2.compactionGuide.sampleCount, 3);
   } finally {
     for (const [p, mode] of protectedPaths) {
       try {

@@ -25,6 +25,7 @@ export const NO_CACHE = { 'Cache-Control': 'no-store' };
 
 const TITLE_RETRY_MS = 15_000;
 const MAX_TITLE_CACHE = 128;
+const HELPER_TRUNCATED_SYM = Symbol.for('contextMonitor.helperTruncated');
 
 const STATIC_ROUTES = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
@@ -280,6 +281,7 @@ export function createMonitorService(options = {}) {
         pluginVersion,
         hasData: false,
         reason: 'no_conversation',
+        compactionGuide: null,
       };
     }
 
@@ -296,6 +298,7 @@ export function createMonitorService(options = {}) {
         reason: 'unreadable',
         errorCode: located.errorCode || 'EIO',
         errorMessage: located.errorMessage || 'Unable to read conversation log',
+        compactionGuide: null,
       };
     }
 
@@ -308,6 +311,7 @@ export function createMonitorService(options = {}) {
         title,
         hasData: false,
         reason: 'waiting_for_transcript',
+        compactionGuide: null,
         etag,
       };
     }
@@ -322,6 +326,7 @@ export function createMonitorService(options = {}) {
         title,
         hasData: false,
         reason: 'waiting_for_transcript',
+        compactionGuide: null,
         etag,
       };
     }
@@ -335,6 +340,7 @@ export function createMonitorService(options = {}) {
         reason: 'unreadable',
         errorCode: snap.errorCode || 'EIO',
         errorMessage: snap.errorMessage || 'Unable to read conversation log',
+        compactionGuide: null,
       };
     }
 
@@ -350,12 +356,18 @@ export function createMonitorService(options = {}) {
         if (!convDirs.includes(candidate)) convDirs.push(candidate);
       }
       const found = [];
+      let truncated = false;
       for (const convDir of convDirs) {
         const helperItems = discoverDiskHelpers(convDir, {
           cache: diskHelperCache,
+          ...(maxHelpers !== undefined ? { maxHelpers } : {}),
           ...(options.helperFsOps ? { fsOps: options.helperFsOps } : {}),
         });
+        if (helperItems?.[HELPER_TRUNCATED_SYM]) truncated = true;
         for (const item of helperItems) found.push(item);
+      }
+      if (truncated) {
+        Object.defineProperty(found, HELPER_TRUNCATED_SYM, { value: true });
       }
       return found;
     };
@@ -380,11 +392,12 @@ export function createMonitorService(options = {}) {
       isBrowserHelper: Boolean(isBrowserHelper),
     });
 
-    const compactionGuide = compactionLearner.getGuide(
-      publicSnap.model,
-      publicSnap.contextWindow
-    );
-    const guideSig = `${compactionGuide.scanState}:${compactionGuide.observedCompactTokens ?? 'none'}:${compactionGuide.sampleCount}:${compactionGuide.heavyAt}:${compactionGuide.heavyBasis}`;
+    const compactionGuide = publicSnap.hasData
+      ? compactionLearner.getGuide(publicSnap.model, publicSnap.contextWindow)
+      : null;
+    const guideSig = compactionGuide
+      ? `${compactionGuide.scanState}:${compactionGuide.observedCompactTokens ?? 'none'}:${compactionGuide.sampleCount}:${compactionGuide.heavyAt}:${compactionGuide.heavyBasis}`
+      : 'none';
 
     const etag = `${pluginVersion}|${convId}|${snap.sig}|${title}|${sub.sigPart}|${guideSig}`;
     if (data?.etag && data.etag === etag) {

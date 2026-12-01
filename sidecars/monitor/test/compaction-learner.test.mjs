@@ -590,3 +590,278 @@ test('createCompactionLearner transitions to scanState error with starter fallba
     scanState: 'error',
   });
 });
+
+test('computeMedian rejects non-numeric falsy/collection inputs and computeCompactionGuide validates post-round > 0', () => {
+  assert.equal(computeMedian([null, '', false, [], 300_000, 320_000]), 310_000);
+  assert.equal(computeMedian([null, undefined, '', '   ', false, true, [], {}, NaN, Infinity]), null);
+  assert.equal(computeMedian(['300000', ' 320000 ']), 310_000);
+  assert.equal(computeMedian([0]), 0);
+
+  // Sub-0.5 rounds to 0 -> resolves to null / sampleCount 0
+  assert.deepEqual(
+    computeCompactionGuide({
+      observedCompactTokens: 0.4,
+      sampleCount: 1,
+      contextWindow: 1_000_000,
+      scanState: 'ready',
+    }),
+    {
+      observedCompactTokens: null,
+      sampleCount: 0,
+      heavyAt: 160_000,
+      heavyBasis: 'starter_default',
+      scanState: 'ready',
+    }
+  );
+
+  // Falsy, boolean, and array values must never coerce to 0 or 1
+  for (const badObserved of [null, undefined, '', '  ', false, true, [], [300_000], {}]) {
+    assert.deepEqual(
+      computeCompactionGuide({
+        observedCompactTokens: badObserved,
+        sampleCount: 2,
+        contextWindow: 200_000,
+        scanState: 'ready',
+      }),
+      {
+        observedCompactTokens: null,
+        sampleCount: 0,
+        heavyAt: 140_000,
+        heavyBasis: 'starter_capped',
+        scanState: 'ready',
+      }
+    );
+  }
+
+  assert.deepEqual(
+    computeCompactionGuide({
+      observedCompactTokens: 300_000,
+      sampleCount: true,
+      contextWindow: false,
+      scanState: 'ready',
+    }),
+    {
+      observedCompactTokens: null,
+      sampleCount: 0,
+      heavyAt: 160_000,
+      heavyBasis: 'starter_default',
+      scanState: 'ready',
+    }
+  );
+});
+
+test('scanTranscriptForCompactions excludes prefix-truncated reads and preserves state across zero-context output-only steps', async () => {
+  const dir = makeTempDir();
+  try {
+    // 1. Full vs prefix-truncated read with trailing Browser Session Checkpoint
+    const prefixPath = join(dir, 'prefix.jsonl');
+    const firstPart = [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 300_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 60_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }),
+    ].join('\n') + '\n';
+    const trailingCheckpoint =
+      JSON.stringify({
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        content: '# Browser Session Checkpoint\nSnapshot',
+      }) + '\n';
+    writeFileSync(prefixPath, firstPart + trailingCheckpoint);
+
+    const truncatedRes = await scanTranscriptForCompactions(prefixPath, {
+      maxReadBytes: Buffer.byteLength(firstPart, 'utf8'),
+    });
+    assert.equal(truncatedRes.truncated, true);
+    assert.equal(truncatedRes.events.length, 1);
+    assert.deepEqual(truncatedRes.genuineEvents, []);
+
+    const fullPath = join(dir, 'full.jsonl');
+    writeFileSync(fullPath, firstPart);
+    const fullRes = await scanTranscriptForCompactions(fullPath);
+    assert.equal(fullRes.truncated, false);
+    assert.equal(fullRes.genuineEvents.length, 1);
+
+    // 2. Zero-context output-only steps preserve prevTotalContext and pendingManualCompact
+    const outputOnlyAuto = join(dir, 'output-only-auto.jsonl');
+    writeFileSync(
+      outputOnlyAuto,
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 200_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          output_tokens: 150,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 40_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+      ].join('\n') + '\n'
+    );
+    const autoRes = await scanTranscriptForCompactions(outputOnlyAuto);
+    assert.equal(autoRes.truncated, false);
+    assert.equal(autoRes.genuineEvents.length, 1);
+    assert.equal(autoRes.genuineEvents[0].preTokens, 200_000);
+    assert.equal(autoRes.genuineEvents[0].postTokens, 40_000);
+
+    const outputOnlyManual = join(dir, 'output-only-manual.jsonl');
+    writeFileSync(
+      outputOnlyManual,
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 200_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({ type: 'USER_INPUT', content: '/compact' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          output_tokens: 150,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 40_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+      ].join('\n') + '\n'
+    );
+    const manualRes = await scanTranscriptForCompactions(outputOnlyManual);
+    assert.equal(manualRes.truncated, false);
+    assert.equal(manualRes.events.length, 1);
+    assert.equal(manualRes.events[0].manualCompact, true);
+    assert.deepEqual(manualRes.genuineEvents, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runStartupScan skips EACCES/EPERM brain roots, ignores prefix-truncated maxTotalBytes files, and errors on EIO', async () => {
+  const dir = makeTempDir();
+  const protectedPaths = [];
+  try {
+    const eaccesRoot = join(dir, 'root-eacces');
+    const epermRoot = join(dir, 'root-eperm');
+    const healthyRoot = join(dir, 'root-healthy');
+    const baseTime = Date.now() - 50_000;
+
+    mkdirSync(join(eaccesRoot, 'brain'), { recursive: true });
+    mkdirSync(join(epermRoot, 'brain'), { recursive: true });
+
+    const goodId = '70000000-0000-0000-0000-000000000001';
+    const truncId = '70000000-0000-0000-0000-000000000002';
+
+    // Newest file is valid and fits inside maxTotalBytes
+    const goodPath = writeTranscript(
+      healthyRoot,
+      goodId,
+      [
+        { type: 'PLANNER_RESPONSE', model: 'model-good', input_tokens: 240_000, cache_read_tokens: 0, output_tokens: 10 },
+        { type: 'PLANNER_RESPONSE', model: 'model-good', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 10 },
+      ],
+      baseTime + 2_000
+    );
+    const goodBytes = statSync(goodPath).size;
+
+    // Older second file has early compaction + trailing browser checkpoint beyond remaining budget
+    writeTranscript(
+      healthyRoot,
+      truncId,
+      [
+        { type: 'PLANNER_RESPONSE', model: 'model-trunc-only', input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 10 },
+        { type: 'PLANNER_RESPONSE', model: 'model-trunc-only', input_tokens: 60_000, cache_read_tokens: 0, output_tokens: 10 },
+        { type: 'CHECKPOINT', source: 'SYSTEM', content: '# Browser Session Checkpoint\n' + 'x'.repeat(200) },
+      ],
+      baseTime + 1_000
+    );
+
+    const realReaddir = (await import('node:fs/promises')).readdir;
+    const learner = createCompactionLearner({
+      appDataDirs: [eaccesRoot, epermRoot, healthyRoot],
+      maxTotalBytes: goodBytes + 220, // enough to read goodPath completely, truncates truncId mid-file
+      fsPromises: {
+        readdir: async (p) => {
+          if (p === join(eaccesRoot, 'brain')) {
+            throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' });
+          }
+          if (p === join(epermRoot, 'brain')) {
+            throw Object.assign(new Error('EPERM: not permitted'), { code: 'EPERM' });
+          }
+          return realReaddir(p);
+        },
+      },
+    });
+    await learner.whenReady();
+    assert.equal(learner.getScanState(), 'ready');
+    assert.equal(learner.getGuide('model-good', 1_000_000).sampleCount, 1);
+    assert.equal(learner.getGuide('model-good', 1_000_000).observedCompactTokens, 240_000);
+    // Truncated transcript must NOT enter observations
+    assert.equal(learner.getGuide('model-trunc-only', 1_000_000).sampleCount, 0);
+    assert.equal(learner.getGuide('model-trunc-only', 1_000_000).observedCompactTokens, null);
+
+    // Real chmod 000 brain/ root + readable sibling root
+    if (CAN_TEST_CHMOD) {
+      const chmodRoot = join(dir, 'root-chmod');
+      const chmodBrain = join(chmodRoot, 'brain');
+      mkdirSync(chmodBrain, { recursive: true });
+      chmodSync(chmodBrain, 0o000);
+      protectedPaths.push([chmodBrain, 0o755]);
+
+      const chmodLearner = createCompactionLearner({
+        appDataDirs: [chmodRoot, healthyRoot],
+      });
+      await chmodLearner.whenReady();
+      assert.equal(chmodLearner.getScanState(), 'ready');
+      assert.equal(chmodLearner.getGuide('model-good', 1_000_000).sampleCount, 1);
+    }
+
+    // Fatal readdir error (EIO) still yields scanState 'error'
+    const fatalLearner = createCompactionLearner({
+      appDataDirs: [healthyRoot],
+      fsPromises: {
+        readdir: async () => {
+          throw Object.assign(new Error('EIO: input/output error'), { code: 'EIO' });
+        },
+      },
+    });
+    await fatalLearner.whenReady();
+    assert.equal(fatalLearner.getScanState(), 'error');
+  } finally {
+    for (const [p, mode] of protectedPaths) {
+      try {
+        chmodSync(p, mode);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

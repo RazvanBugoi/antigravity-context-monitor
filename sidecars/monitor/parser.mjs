@@ -18,7 +18,7 @@ import {
 import { basename, join } from 'node:path';
 
 const MAX_CACHE_ENTRIES = 128;
-const MAX_HELPER_CACHE_ENTRIES = 256;
+const MAX_HELPER_CACHE_ENTRIES = 2048;
 const MAX_RECENT_STEPS = 60;
 const MAX_SUBAGENT_REFS = 256;
 const DEFAULT_MAX_HELPERS = 64;
@@ -71,6 +71,7 @@ const NON_SWARM_TOOLS = new Set(TOOL_SIGNATURES.map(([, tool]) => tool));
 const HELPER_SCAN_DIRS = ['subagents', 'swarm', 'workers', 'team'];
 const HELPER_SCAN_FILES = ['swarm.json', 'roster.json', 'workers.json', 'team.json'];
 const ROSTER_ARRAY_KEYS = new Set(['workers', 'roster', 'team', 'members', 'subagents', 'agents']);
+const HELPER_TRUNCATED_SYM = Symbol.for('contextMonitor.helperTruncated');
 
 /**
  * Infer model family and context window from a model identifier string.
@@ -291,6 +292,8 @@ function upsertHelperEntry(targetMap, id, role = '', maxEntries = MAX_SUBAGENT_R
   }
   if (targetMap.size < maxEntries) {
     targetMap.set(cleanId, { id: cleanId, role: cleanRole });
+  } else {
+    targetMap[HELPER_TRUNCATED_SYM] = true;
   }
 }
 
@@ -450,15 +453,87 @@ export function isPlannerResponseRecord(obj) {
 
 /**
  * Return true when consecutive total context sizes indicate a compaction drop.
+ * Requires a positive current totalContext so zero-context output-only steps do not trigger.
  * @param {number} prevTotalContext
  * @param {number} totalContext
  * @returns {boolean}
  */
 export function isCompactionDrop(prevTotalContext, totalContext) {
   return (
+    Number.isFinite(prevTotalContext) &&
+    Number.isFinite(totalContext) &&
+    totalContext > 0 &&
     prevTotalContext > COMPACTION_DROP_MIN_PREV &&
     totalContext < prevTotalContext * COMPACTION_DROP_RATIO
   );
+}
+
+/**
+ * Advance shared planner compaction/model state for one PLANNER_RESPONSE record.
+ * Returns null if the record carries zero context and zero output tokens.
+ * When `totalContext === 0` (output-only step), preserves `prevTotalContext`,
+ * `prevContextModel`, and pending manual/browser flags, sets `delta: 0`, and never compacts.
+ *
+ * @param {object} state
+ * @param {object} obj
+ * @returns {object|null}
+ */
+export function advancePlannerCompactionState(state, obj) {
+  const rawFresh = Number(obj?.input_tokens);
+  const rawCached = Number(obj?.cache_read_tokens);
+  const rawOut = Number(obj?.output_tokens);
+  const fresh = Number.isFinite(rawFresh) ? rawFresh : 0;
+  const cachedTok = Number.isFinite(rawCached) ? rawCached : 0;
+  const outTok = Number.isFinite(rawOut) ? rawOut : 0;
+  const totalContext = fresh + cachedTok;
+  if (totalContext <= 0 && outTok <= 0) return null;
+
+  const prevModel = state.latestModel || '';
+  const stepModel = obj?.model ? String(obj.model) : prevModel || '';
+  const modelSwitched = Boolean(prevModel && stepModel && stepModel !== prevModel);
+  if (stepModel) state.latestModel = stepModel;
+
+  const hasContext = totalContext > 0;
+  const preTokens = state.prevTotalContext || 0;
+  const preModel = state.prevContextModel ?? prevModel;
+  const delta = hasContext ? (preTokens > 0 ? totalContext - preTokens : totalContext) : 0;
+  const compacted = hasContext && isCompactionDrop(preTokens, totalContext);
+  const manualCompact = Boolean(compacted && state.pendingManualCompact);
+  const browserCheckpoint = Boolean(compacted && state.pendingBrowserCheckpoint);
+
+  const event = compacted
+    ? {
+        prevModel: preModel,
+        model: stepModel,
+        modelSwitched: Boolean(modelSwitched || (preModel && stepModel && stepModel !== preModel)),
+        preTokens,
+        postTokens: totalContext,
+        manualCompact,
+        browserCheckpoint,
+      }
+    : null;
+
+  if (hasContext) {
+    state.prevTotalContext = totalContext;
+    state.prevContextModel = stepModel;
+    state.pendingManualCompact = false;
+    state.pendingBrowserCheckpoint = false;
+  }
+
+  return {
+    fresh,
+    cachedTok,
+    outTok,
+    totalContext,
+    prevModel,
+    stepModel,
+    modelSwitched,
+    delta,
+    compacted,
+    manualCompact,
+    browserCheckpoint,
+    event,
+  };
 }
 
 function createParserState() {
@@ -475,6 +550,7 @@ function createParserState() {
     compactions: 0,
     modelSwitches: 0,
     latestModel: '',
+    prevContextModel: '',
     prevTotalContext: 0,
     pendingToolReturns: 0,
     pendingMediaCount: 0,
@@ -629,33 +705,21 @@ function processLine(state, line) {
   }
 
   if (isPlannerResponseRecord(obj)) {
-    const fresh = Number(obj.input_tokens) || 0;
-    const cachedTok = Number(obj.cache_read_tokens) || 0;
-    const outTok = Number(obj.output_tokens) || 0;
-    const totalContext = fresh + cachedTok;
-    if (totalContext === 0 && outTok === 0) return;
+    const step = advancePlannerCompactionState(state, obj);
+    if (!step) return;
 
-    const prevModel = state.latestModel;
-    const stepModel = obj.model ? String(obj.model) : prevModel || '';
-    const modelSwitched = Boolean(prevModel && stepModel && stepModel !== prevModel);
-    if (modelSwitched) state.modelSwitches += 1;
-    if (stepModel) state.latestModel = stepModel;
+    if (step.modelSwitched) state.modelSwitches += 1;
 
-    const cacheHitPct = totalContext > 0 ? (cachedTok / totalContext) * 100 : 0;
-    const delta = state.prevTotalContext > 0 ? totalContext - state.prevTotalContext : totalContext;
-    const compacted = isCompactionDrop(state.prevTotalContext, totalContext);
-    if (compacted) {
+    const cacheHitPct = step.totalContext > 0 ? (step.cachedTok / step.totalContext) * 100 : 0;
+    const stepIndex = typeof obj.step_index === 'number' ? obj.step_index : state.steps.length;
+    const turnNum = state.steps.length + 1;
+
+    if (step.compacted) {
       state.compactions += 1;
       state.compactionEvents.push({
-        stepIndex: typeof obj.step_index === 'number' ? obj.step_index : state.steps.length,
-        turnNum: state.steps.length + 1,
-        prevModel,
-        model: stepModel,
-        modelSwitched,
-        preTokens: state.prevTotalContext,
-        postTokens: totalContext,
-        manualCompact: state.pendingManualCompact,
-        browserCheckpoint: state.pendingBrowserCheckpoint,
+        stepIndex,
+        turnNum,
+        ...step.event,
       });
     }
 
@@ -677,20 +741,21 @@ function processLine(state, line) {
     const stepMediaTypes = [...state.pendingMediaTypes];
 
     state.steps.push({
-      stepIndex: typeof obj.step_index === 'number' ? obj.step_index : state.steps.length,
-      turnNum: state.steps.length + 1,
+      stepIndex,
+      turnNum,
       createdAt: obj.created_at || null,
-      model: stepModel,
-      modelLabel: formatModelName(stepModel),
-      modelSwitched,
-      prevModelLabel: modelSwitched ? formatModelName(prevModel) : '',
-      freshTokens: fresh,
-      cacheReadTokens: cachedTok,
-      totalContext,
-      outputTokens: outTok,
+      model: step.stepModel,
+      modelLabel: formatModelName(step.stepModel),
+      modelSwitched: step.modelSwitched,
+      prevModelLabel: step.modelSwitched ? formatModelName(step.prevModel) : '',
+      freshTokens: step.fresh,
+      cacheReadTokens: step.cachedTok,
+      totalContext: step.totalContext,
+      outputTokens: step.outTok,
       cacheHitPct: Math.round(cacheHitPct * 10) / 10,
-      delta,
-      compacted,
+      delta: step.delta,
+      compacted: step.compacted,
+      manualCompact: step.manualCompact,
       toolsCount: tools.length,
       tools: tools.slice(0, 8),
       toolReturnsCount: stepToolReturns,
@@ -700,21 +765,18 @@ function processLine(state, line) {
       mediaTypes: stepMediaTypes,
     });
 
-    state.totalFreshInput += fresh;
-    state.totalCacheRead += cachedTok;
-    state.totalOutput += outTok;
+    state.totalFreshInput += step.fresh;
+    state.totalCacheRead += step.cachedTok;
+    state.totalOutput += step.outTok;
     state.totalToolCalls += tools.length;
     state.totalToolReturns += stepToolReturns;
     state.totalMediaItems += stepMediaCount;
     if (stepMediaCount > 0) state.mediaSteps += 1;
-    state.prevTotalContext = totalContext;
 
     state.pendingToolReturns = 0;
     state.pendingMediaCount = 0;
     state.pendingMediaTypes = new Set();
     state.pendingPayloads = [];
-    state.pendingManualCompact = false;
-    state.pendingBrowserCheckpoint = false;
   }
 }
 
@@ -798,7 +860,16 @@ function setCacheEntry(cacheMap, key, entry, maxEntries) {
   }
 }
 
-function positiveIntOr(value, fallback) {
+/**
+ * Return a positive integer >= 1 from a numeric input, or `fallback`.
+ * @param {unknown} value
+ * @param {number} fallback
+ * @returns {number}
+ */
+export function positiveIntOr(value, fallback) {
+  if (typeof value !== 'number' && (typeof value !== 'string' || value.trim() === '')) {
+    return fallback;
+  }
   const num = Number(value);
   return Number.isFinite(num) && num >= 1 ? Math.floor(num) : fallback;
 }
@@ -986,9 +1057,11 @@ function readHelperJsonFile(filePath, helperMap, allowFilenameId, ctx) {
     cached.ino === st.ino &&
     cached.mtimeMs === st.mtimeMs &&
     cached.size === st.size &&
-    cached.allowFilenameId === allowFilenameId
+    cached.allowFilenameId === allowFilenameId &&
+    cached.maxHelpers === maxHelpers
   ) {
     setCacheEntry(cache, fileKey, cached, maxCacheEntries);
+    if (cached.truncated) helperMap[HELPER_TRUNCATED_SYM] = true;
     for (const entry of cached.entries) {
       upsertHelperEntry(helperMap, entry.id, entry.role, maxHelpers);
     }
@@ -1018,6 +1091,8 @@ function readHelperJsonFile(filePath, helperMap, allowFilenameId, ctx) {
   }
 
   const entries = [...fileMap.values()];
+  const fileTruncated = Boolean(fileMap[HELPER_TRUNCATED_SYM]);
+  if (fileTruncated) helperMap[HELPER_TRUNCATED_SYM] = true;
   if (cache) {
     setCacheEntry(
       cache,
@@ -1027,6 +1102,8 @@ function readHelperJsonFile(filePath, helperMap, allowFilenameId, ctx) {
         mtimeMs: st.mtimeMs,
         size: st.size,
         allowFilenameId,
+        maxHelpers,
+        truncated: fileTruncated,
         entries,
       },
       maxCacheEntries
@@ -1075,6 +1152,7 @@ export function discoverDiskHelpers(convDir, options = {}) {
 
     const cachedDir = cache?.get(dirKey);
     let names;
+    let dirTruncated = false;
     if (
       cachedDir &&
       cachedDir.ino === dirSt.ino &&
@@ -1083,13 +1161,15 @@ export function discoverDiskHelpers(convDir, options = {}) {
     ) {
       setCacheEntry(cache, dirKey, cachedDir, maxCacheEntries);
       names = cachedDir.names;
+      dirTruncated = Boolean(cachedDir.truncated);
     } else {
       try {
-        names = fs
+        const allJson = fs
           .readdirSync(dirPath)
           .filter((n) => n.endsWith('.json'))
-          .sort()
-          .slice(0, maxDirFiles);
+          .sort();
+        dirTruncated = allJson.length > maxDirFiles;
+        names = allJson.slice(0, maxDirFiles);
       } catch {
         cache?.delete(dirKey);
         continue;
@@ -1102,12 +1182,14 @@ export function discoverDiskHelpers(convDir, options = {}) {
             ino: dirSt.ino,
             mtimeMs: dirSt.mtimeMs,
             maxDirFiles,
+            truncated: dirTruncated,
             names,
           },
           maxCacheEntries
         );
       }
     }
+    if (dirTruncated) helperMap[HELPER_TRUNCATED_SYM] = true;
 
     for (const name of names) {
       readHelperJsonFile(join(dirPath, name), helperMap, true, ctx);
@@ -1118,7 +1200,11 @@ export function discoverDiskHelpers(convDir, options = {}) {
     readHelperJsonFile(join(sysDir, fileName), helperMap, false, ctx);
   }
 
-  return [...helperMap.values()];
+  const out = [...helperMap.values()];
+  if (helperMap[HELPER_TRUNCATED_SYM]) {
+    Object.defineProperty(out, HELPER_TRUNCATED_SYM, { value: true });
+  }
+  return out;
 }
 
 /**
@@ -1180,6 +1266,7 @@ export function aggregateSubagents(
   if (discoverHelpers && parentConvId) {
     try {
       const rootDisk = discoverHelpers(parentConvId, options?.parentTranscriptPath ?? null);
+      if (rootDisk?.[HELPER_TRUNCATED_SYM]) truncated = true;
       for (const entry of rootDisk || []) enqueue(entry);
     } catch {
       // Ignore unreadable helper discovery errors.
@@ -1265,6 +1352,7 @@ export function aggregateSubagents(
     if (discoverHelpers) {
       try {
         const childDisk = discoverHelpers(node.id, subPath || null);
+        if (childDisk?.[HELPER_TRUNCATED_SYM]) truncated = true;
         for (const child of childDisk || []) enqueue(child);
       } catch {
         // Ignore unreadable helper discovery errors.

@@ -16,13 +16,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ID_RE,
+  advancePlannerCompactionState,
   aggregateSubagents,
   discoverDiskHelpers,
   formatModelName,
   inferContextWindow,
   inferModelMeta,
+  isCompactionDrop,
   isMissingFsError,
   parseTranscriptIncremental,
+  positiveIntOr,
 } from '../parser.mjs';
 
 const CAN_TEST_CHMOD = process.platform !== 'win32' && process.getuid?.() !== 0;
@@ -1172,6 +1175,282 @@ test('enforces all masked parser guards: mixed exact+ambiguous returns, non-swar
     assert.equal(snap.compactionEvents[0].preTokens, 20_000);
     assert.equal(snap.compactionEvents[1].manualCompact, false);
     assert.equal(snap.compactionEvents[1].preTokens, 200_000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('positiveIntOr, isCompactionDrop, zero-context output-only steps, and steps[].manualCompact work consistently', () => {
+  assert.equal(positiveIntOr(12, 64), 12);
+  assert.equal(positiveIntOr(12.9, 64), 12);
+  assert.equal(positiveIntOr(' 8 ', 64), 8);
+  for (const invalid of [0, -5, 0.5, NaN, Infinity, null, undefined, '', '   ', false, true, [], {}]) {
+    assert.equal(positiveIntOr(invalid, 64), 64);
+  }
+
+  assert.equal(isCompactionDrop(20_000, 0), false);
+  assert.equal(isCompactionDrop(20_000, NaN), false);
+  assert.equal(isCompactionDrop(20_000, 5_000), true);
+
+  // Direct advancePlannerCompactionState sanity check
+  const directState = {
+    latestModel: 'gemini-4-neon-high',
+    prevContextModel: 'gemini-4-neon-high',
+    prevTotalContext: 20_000,
+    pendingManualCompact: true,
+    pendingBrowserCheckpoint: false,
+  };
+  const zeroStep = advancePlannerCompactionState(directState, {
+    type: 'PLANNER_RESPONSE',
+    model: 'gemini-4-neon-high',
+    input_tokens: 0,
+    cache_read_tokens: 0,
+    output_tokens: 120,
+  });
+  assert.equal(zeroStep.compacted, false);
+  assert.equal(zeroStep.manualCompact, false);
+  assert.equal(zeroStep.delta, 0);
+  assert.equal(directState.prevTotalContext, 20_000);
+  assert.equal(directState.pendingManualCompact, true);
+
+  const dir = makeTempDir();
+  try {
+    const p = join(dir, 'transcript.jsonl');
+    const lines = [
+      // Step 1: 20k context
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+      // Both-zero step: ignored completely
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+      }),
+      // Step 2: Zero-context output-only step -> delta 0, compacted false, manualCompact false, preserves 20k
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 150,
+      }),
+      // Step 3: 5k drop -> detects compaction from preserved 20k (auto-compact: manualCompact false)
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 5_000,
+        cache_read_tokens: 0,
+        output_tokens: 80,
+      }),
+      // Climb to 30k, send /compact, then NON-compacting step (35k) -> manualCompact false & clears pending
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 30_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+      JSON.stringify({ type: 'USER_INPUT', content: '/compact' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 35_000,
+        cache_read_tokens: 0,
+        output_tokens: 90,
+      }),
+      // Auto drop after non-compacting step -> manualCompact must be false
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 8_000,
+        cache_read_tokens: 0,
+        output_tokens: 60,
+      }),
+      // Climb to 40k, send /compact, then zero-context output-only step, then 10k compaction -> manualCompact true!
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 40_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+      JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>/compact</USER_REQUEST>' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 40,
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 70,
+      }),
+      // Model switch across zero-context output-only step preserves preContextModel so compactionEvent flags modelSwitched
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 50_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 40,
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 60,
+      }),
+    ];
+    writeFileSync(p, lines.join('\n') + '\n');
+
+    const snap = parseTranscriptIncremental(p);
+    assert.equal(snap.modelSteps, 12);
+
+    // Step index 1 is first output-only step
+    assert.equal(snap.steps[1].totalContext, 0);
+    assert.equal(snap.steps[1].outputTokens, 150);
+    assert.equal(snap.steps[1].delta, 0);
+    assert.equal(snap.steps[1].compacted, false);
+    assert.equal(snap.steps[1].manualCompact, false);
+
+    // Step index 2 detects compaction from preserved 20k
+    assert.equal(snap.steps[2].compacted, true);
+    assert.equal(snap.steps[2].manualCompact, false);
+    assert.equal(snap.steps[2].delta, -15_000);
+
+    // Step index 4 is non-compacting step after /compact; step 5 is subsequent auto-compact
+    assert.equal(snap.steps[4].compacted, false);
+    assert.equal(snap.steps[4].manualCompact, false);
+    assert.equal(snap.steps[5].compacted, true);
+    assert.equal(snap.steps[5].manualCompact, false);
+
+    // Step index 7 is output-only after /compact; step 8 is compaction inheriting pending /compact
+    assert.equal(snap.steps[7].compacted, false);
+    assert.equal(snap.steps[7].manualCompact, false);
+    assert.equal(snap.steps[7].delta, 0);
+    assert.equal(snap.steps[8].compacted, true);
+    assert.equal(snap.steps[8].manualCompact, true);
+    assert.equal(snap.steps[8].delta, -30_000);
+
+    // Compaction event after output-only model switch retains preModel = gemini-4-neon-high & modelSwitched = true
+    assert.equal(snap.compactionEvents[3].prevModel, 'gemini-4-neon-high');
+    assert.equal(snap.compactionEvents[3].model, 'claude-sonnet-4-5');
+    assert.equal(snap.compactionEvents[3].modelSwitched, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('helper cache avoids thrashing near 64 helpers and isolates cached files by maxHelpers', () => {
+  const dir = makeTempDir();
+  try {
+    const rootId = 'aaaaaaaa-1111-1111-1111-111111111111';
+    const rootDir = join(dir, rootId);
+    const rootSubDir = join(rootDir, '.system_generated', 'subagents');
+    mkdirSync(rootSubDir, { recursive: true });
+
+    const helperIds = [];
+    for (let i = 1; i <= 64; i += 1) {
+      const hid = `bbbbbbbb-0000-0000-0000-${String(i).padStart(12, '0')}`;
+      helperIds.push(hid);
+      writeFileSync(join(rootSubDir, `${hid}.json`), JSON.stringify({ conversationId: hid, role: `H${i}` }));
+      mkdirSync(join(dir, hid, '.system_generated', 'logs'), { recursive: true });
+      for (const sub of ['subagents', 'swarm', 'workers', 'team']) {
+        mkdirSync(join(dir, hid, '.system_generated', sub), { recursive: true });
+      }
+    }
+
+    let readdirCalls = 0;
+    let readFileCalls = 0;
+    const fsOps = {
+      statSync,
+      readdirSync: (p) => {
+        readdirCalls += 1;
+        return readdirSync(p);
+      },
+      readFileSync: (p, enc) => {
+        readFileCalls += 1;
+        return readFileSync(p, enc);
+      },
+    };
+
+    const sharedCache = new Map();
+    const discover = (id) =>
+      discoverDiskHelpers(join(dir, id), {
+        cache: sharedCache,
+        fsOps,
+      });
+
+    // Poll 1: root + 64 helpers creates > 256 cache entries (65 * 4 dirs + 64 files = 324+)
+    const agg1 = aggregateSubagents([], rootId, () => null, new Map(), {
+      maxHelpers: 64,
+      discoverHelpers: discover,
+    });
+    assert.equal(agg1.summary.count, 64);
+    assert.ok(sharedCache.size > 256, `Expected > 256 helper cache entries, got ${sharedCache.size}`);
+    assert.ok(readdirCalls > 0);
+    assert.ok(readFileCalls > 0);
+
+    // Poll 2: steady poll must have ZERO readdirSync and ZERO readFileSync calls (no cache eviction thrash)
+    readdirCalls = 0;
+    readFileCalls = 0;
+    const agg2 = aggregateSubagents([], rootId, () => null, new Map(), {
+      maxHelpers: 64,
+      discoverHelpers: discover,
+    });
+    assert.equal(agg2.summary.count, 64);
+    assert.equal(readdirCalls, 0);
+    assert.equal(readFileCalls, 0);
+
+    // maxHelpers isolation on shared cache for discoverDiskHelpers
+    const isolatedConv = join(dir, 'cccccccc-2222-2222-2222-222222222222');
+    const isoSys = join(isolatedConv, '.system_generated');
+    mkdirSync(isoSys, { recursive: true });
+    writeFileSync(
+      join(isoSys, 'swarm.json'),
+      JSON.stringify({
+        workers: [
+          { workerConversationId: helperIds[0], name: 'W1' },
+          { workerConversationId: helperIds[1], name: 'W2' },
+          { workerConversationId: helperIds[2], name: 'W3' },
+          { workerConversationId: helperIds[3], name: 'W4' },
+        ],
+      })
+    );
+
+    const isoCache = new Map();
+    readFileCalls = 0;
+    const resMax2 = discoverDiskHelpers(isolatedConv, { cache: isoCache, maxHelpers: 2, fsOps });
+    assert.equal(resMax2.length, 2);
+    assert.equal(readFileCalls, 1);
+
+    // Matching maxHelpers hits cache (0 reads)
+    const resMax2Hit = discoverDiskHelpers(isolatedConv, { cache: isoCache, maxHelpers: 2, fsOps });
+    assert.equal(resMax2Hit.length, 2);
+    assert.equal(readFileCalls, 1);
+
+    // Distinct maxHelpers on shared cache misses and re-reads all 4 workers
+    const resMax4 = discoverDiskHelpers(isolatedConv, { cache: isoCache, maxHelpers: 4, fsOps });
+    assert.equal(resMax4.length, 4);
+    assert.equal(readFileCalls, 2);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
