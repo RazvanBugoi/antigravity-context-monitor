@@ -50,7 +50,7 @@ function createServiceHarness(svc, options = {}) {
       if (el.id === 'guide-key-heavy') return { left: 16, top: 490, width: 140, height: 18 };
       if (el.id === 'guide-pill-heavy') return { left: 200, top: 390, width: 130, height: 18 };
       if (el.id === 'guide-pill-compact') return { left: 190, top: 365, width: 140, height: 18 };
-      if (el.id === 'stat-subagents-wrap') return { left: 220, top: 300, width: 100, height: 16 };
+      if (el.id === 'stat-helpers-wrap') return { left: 220, top: 300, width: 100, height: 16 };
       return { left: 20, top: 20, width: 60, height: 20 };
     },
   });
@@ -136,14 +136,22 @@ test('integration: static routes, forwarded conversationId/etag, subagents: null
       getTitle: () => 'Integration Chat',
     });
 
-    // Verify page + /chart-guides.js static route
+    // Verify page + static routes (/ui-utils.js, /chart-guides.js, /calm-summary.js)
     const page = svc.handlePage();
+    assert.ok(page.body.includes(`/ui-utils.js?v=${svc.pluginVersion}`));
     assert.ok(page.body.includes(`/chart-guides.js?v=${svc.pluginVersion}`));
-    const cgStatic = svc.handleStatic('/chart-guides.js');
-    assert.ok(cgStatic);
-    assert.equal(cgStatic.contentType, 'application/javascript; charset=utf-8');
-    assert.deepEqual(cgStatic.headers, NO_CACHE);
-    assert.ok(cgStatic.body.includes('__ContextMonitorChartGuides'));
+    assert.ok(page.body.includes(`/calm-summary.js?v=${svc.pluginVersion}`));
+    for (const [route, marker] of [
+      ['/ui-utils.js', '__ContextMonitorUiUtils'],
+      ['/chart-guides.js', '__ContextMonitorChartGuides'],
+      ['/calm-summary.js', '__ContextMonitorCalmSummary'],
+    ]) {
+      const staticRes = svc.handleStatic(route);
+      assert.ok(staticRes, `missing static route ${route}`);
+      assert.equal(staticRes.contentType, 'application/javascript; charset=utf-8');
+      assert.deepEqual(staticRes.headers, NO_CACHE);
+      assert.ok(staticRes.body.includes(marker));
+    }
 
     const { app, clock, dom, forwardedRequests } = createServiceHarness(svc, {
       conversationId: activeId,
@@ -160,7 +168,7 @@ test('integration: static routes, forwarded conversationId/etag, subagents: null
       assert.equal(forwardedRequests[0].conversationId, activeId);
       assert.equal(forwardedRequests[0].etag, '');
       assert.equal(doc.getElementById('dashboard').classList.contains('hidden'), false);
-      assert.equal(doc.getElementById('stat-subagents-wrap').classList.contains('hidden'), true);
+      assert.equal(doc.getElementById('stat-helpers-wrap').classList.contains('hidden'), true);
       assert.equal(doc.getElementById('guide-key-unlearned').textContent, 'Checking chat history…');
       assert.equal(doc.getElementById('guide-pill-heavy').textContent, 'Getting heavy · 160k');
 
@@ -268,12 +276,12 @@ test('integration: unreadable->recovered main transcript clears ETag and unreada
       // 1. Initial poll renders dashboard + unreadable helper notice
       await clock.flushMicrotasks();
       assert.equal(doc.getElementById('dashboard').classList.contains('hidden'), false);
-      const subWrap = doc.getElementById('stat-subagents-wrap');
-      assert.equal(subWrap.classList.contains('hidden'), false);
-      dispatchPointer(subWrap, 'pointerover', { clientX: 250, clientY: 300 });
+      const helpersWrap = doc.getElementById('stat-helpers-wrap');
+      assert.equal(helpersWrap.classList.contains('hidden'), false);
+      dispatchPointer(helpersWrap, 'pointerover', { clientX: 250, clientY: 300 });
       assert.ok(tip.innerHTML.includes('Locked Worker'));
       assert.ok(tip.innerHTML.includes('Unreadable (EISDIR)'));
-      assert.ok(tip.innerHTML.includes('excluded from subagent totals'));
+      assert.ok(tip.innerHTML.includes('excluded from helper totals'));
 
       // 2. Make main transcript unreadable (chmod 000 if non-root POSIX, plus EISDIR fallback)
       const backupPath = `${rootPath}.bak`;
@@ -291,7 +299,8 @@ test('integration: unreadable->recovered main transcript clears ETag and unreada
       assert.equal(doc.getElementById('dashboard').classList.contains('hidden'), true);
       assert.equal(doc.getElementById('empty-state').classList.contains('is-error'), true);
       assert.equal(doc.getElementById('empty-heading').textContent, 'Could not read conversation log');
-      assert.ok(doc.getElementById('empty-sub').textContent.includes(CAN_TEST_CHMOD ? '(EACCES)' : '(EISDIR)'));
+      assert.equal(doc.getElementById('empty-error-detail').classList.contains('hidden'), false);
+      assert.equal(doc.getElementById('empty-error-detail').textContent, CAN_TEST_CHMOD ? 'EACCES' : 'EISDIR');
 
       // 3. Restore main transcript -> next poll sends empty etag (cleared!) and recovers cleanly
       if (CAN_TEST_CHMOD) {

@@ -3,65 +3,23 @@
   const STALE_AFTER_MS = POLL_MS * 4;
   const MAX_BACKOFF_MS = 5000;
 
-  function fmtTokens(n) {
-    const v = Number(n) || 0;
-    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-    if (v >= 10_000) return `${(v / 1_000).toFixed(1)}k`;
-    if (v >= 1_000) return `${(v / 1_000).toFixed(2)}k`;
-    return String(Math.round(v));
-  }
-
-  function fmtExact(n) {
-    return Math.round(Number(n) || 0).toLocaleString();
-  }
-
-  function fmtSignedTokens(d) {
-    if (!d) return '0';
-    return `${d > 0 ? '+' : '-'}${fmtTokens(Math.abs(d))}`;
-  }
-
-  function fmtSignedExact(d) {
-    if (!d) return '0';
-    return `${d > 0 ? '+' : '-'}${fmtExact(Math.abs(d))}`;
-  }
+  const sharedUi = globalThis.__ContextMonitorUiUtils || {};
+  const {
+    fmtGuideTokens,
+    fmtExact,
+    esc,
+    niceScaleMax,
+    fmtDuration,
+    fmtClock,
+    fmtBytes,
+    fmtSignedTokens,
+    fmtSignedExact,
+  } = sharedUi;
 
   function fmtDelta(d, compacted) {
-    if (compacted) return `Compacted (${fmtTokens(Math.abs(d))})`;
+    if (compacted) return `Shrank by ${fmtGuideTokens(Math.abs(d))}`;
     if (!d) return 'No change';
-    return `${d > 0 ? '+' : '-'}${fmtTokens(Math.abs(d))} this step`;
-  }
-
-  function fmtBytes(bytes) {
-    const b = Math.max(0, Number(bytes) || 0);
-    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
-    if (b >= 10 * 1024) return `${Math.round(b / 1024)} KB`;
-    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
-    return `${Math.round(b)} B`;
-  }
-
-  function fmtClock(iso) {
-    if (!iso) return '';
-    const d = new Date(iso);
-    if (Number.isNaN(d.getTime())) return '';
-    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  }
-
-  function fmtDuration(sec) {
-    const s = Math.max(0, Math.floor(sec));
-    if (s >= 3600) {
-      const h = Math.floor(s / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      return `${h}h ${String(m).padStart(2, '0')}m`;
-    }
-    const m = Math.floor(s / 60);
-    const rem = s % 60;
-    return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
-  }
-
-  function esc(s) {
-    return String(s ?? '').replace(/[&<>"']/g, (c) => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
-    }[c]));
+    return d > 0 ? `+${fmtGuideTokens(d)} added` : `-${fmtGuideTokens(Math.abs(d))}`;
   }
 
   function cacheTier(pct) {
@@ -70,27 +28,9 @@
     return 'cold';
   }
 
-  function niceScaleMax(rawMax) {
-    const v = Math.max(1, Number(rawMax) || 1);
-    const exp = Math.pow(10, Math.floor(Math.log10(v)));
-    const frac = v / exp;
-    let nice;
-    if (frac <= 1) nice = 1;
-    else if (frac <= 1.2) nice = 1.2;
-    else if (frac <= 1.5) nice = 1.5;
-    else if (frac <= 2) nice = 2;
-    else if (frac <= 2.5) nice = 2.5;
-    else if (frac <= 3) nice = 3;
-    else if (frac <= 4) nice = 4;
-    else if (frac <= 5) nice = 5;
-    else if (frac <= 6) nice = 6;
-    else if (frac <= 8) nice = 8;
-    else nice = 10;
-    return nice * exp;
-  }
-
   const helpers = {
-    fmtTokens,
+    fmtTokens: fmtGuideTokens,
+    fmtGuideTokens,
     fmtExact,
     fmtSignedTokens,
     fmtSignedExact,
@@ -126,6 +66,8 @@
     const log = env.console ?? console;
     const chartGuides =
       env.chartGuides ?? win.__ContextMonitorChartGuides ?? globalThis.__ContextMonitorChartGuides ?? null;
+    const calmSummary =
+      env.calmSummary ?? win.__ContextMonitorCalmSummary ?? globalThis.__ContextMonitorCalmSummary ?? null;
 
     const $ = (id) => doc.getElementById(id);
     const params = new SearchParams(loc?.search || '');
@@ -148,6 +90,7 @@
     let activeTip = null;
     let restoringFocus = false;
     let reconcilingDom = false;
+    let repliesOpen = true;
     let showAllSteps = false;
     let copyTimer = 0;
     let highlightTimer = 0;
@@ -348,174 +291,6 @@
       el.style.top = `${Math.round(y)}px`;
     }
 
-    function buildCtxLimitTooltip() {
-      if (!lastSnap?.hasData) return '';
-      const rows = [
-        `<div class="tt-head"><span>Context Window</span><span>${fmtExact(lastSnap.contextWindow)}</span></div>`,
-        `<div class="tt-row"><span class="tt-k">Model</span><span class="tt-v">${esc(lastSnap.modelLabel || lastSnap.model || 'Unknown')}</span></div>`,
-        `<div class="tt-row"><span class="tt-k">Remaining</span><span class="tt-v">${fmtExact(lastSnap.remainingTokens)}</span></div>`,
-      ];
-      if (lastSnap.avgStepDelta) {
-        rows.push(`<div class="tt-row"><span class="tt-k">Recent avg +Δ</span><span class="tt-v">${fmtExact(lastSnap.avgStepDelta)}/step</span></div>`);
-      }
-      rows.push(
-        '<div class="tt-note">Window size is inferred from the active model ID (transcripts do not emit model max_tokens).</div>'
-      );
-      return rows.join('');
-    }
-
-    function buildSplitTooltip(scope, segment) {
-      if (!lastSnap?.hasData) return '';
-      const isLast = scope === 'last';
-      const cached = isLast ? lastSnap.latest.cacheReadTokens : lastSnap.totals.cacheRead;
-      const fresh = isLast ? lastSnap.latest.freshTokens : lastSnap.totals.freshInput;
-      const total = cached + fresh;
-      const isCached = segment === 'cached';
-      const val = isCached ? cached : fresh;
-      const pct = total > 0 ? ((val / total) * 100).toFixed(1) : '0.0';
-      const title = isLast ? 'Last Step Cache' : 'Session Cache';
-      const segLabel = isCached ? 'Cached (Cache Hit)' : 'Fresh (Uncached)';
-      const dotCls = isCached ? 'cached' : 'fresh';
-      const otherLabel = isCached ? 'Fresh (Uncached)' : 'Cached';
-      const otherVal = isCached ? fresh : cached;
-
-      return `<div class="tt-head"><span>${title}</span><span>${pct}%</span></div>
-        <div class="tt-row"><span class="tt-k"><span class="sub-dot ${dotCls}"></span>${segLabel}</span><span class="tt-v">${fmtExact(val)}</span></div>
-        <div class="tt-row"><span class="tt-k">${otherLabel}</span><span class="tt-v">${fmtExact(otherVal)}</span></div>
-        <div class="tt-row"><span class="tt-k">Total input</span><span class="tt-v">${fmtExact(total)}</span></div>`;
-    }
-
-    function buildStepChartTooltip(s) {
-      const freshPct = s.totalContext > 0 ? (100 - s.cacheHitPct).toFixed(1) : '0.0';
-      const clock = fmtClock(s.createdAt);
-      const compactNote = s.compacted ? ' · Compacted' : '';
-      let extra = '';
-      if (s.modelLabel) {
-        const sw = s.modelSwitched && s.prevModelLabel ? ` (from ${s.prevModelLabel})` : '';
-        extra += `<div class="tt-note">Model: ${esc(s.modelLabel)}${esc(sw)}</div>`;
-      }
-      if (s.toolsCount > 0) {
-        const more = s.toolsCount > s.tools.length ? ` (+${s.toolsCount - s.tools.length})` : '';
-        extra += `<div class="tt-note">Tools (${s.toolsCount}): ${esc(s.tools.join(', '))}${more}</div>`;
-      }
-      if (s.toolReturnsCount > 0 || s.mediaCount > 0) {
-        const parts = [];
-        if (s.toolReturnsCount > 0) parts.push(`${s.toolReturnsCount} tool return${s.toolReturnsCount === 1 ? '' : 's'}`);
-        if (s.mediaCount > 0) {
-          const types = s.mediaTypes?.length ? ` (${s.mediaTypes.join(', ')})` : '';
-          parts.push(`${s.mediaCount} media${types}`);
-        }
-        extra += `<div class="tt-note">Incoming before step: ${esc(parts.join(' · '))}</div>`;
-      }
-      if (s.heavyReturns?.length > 0) {
-        const sep = s.heavyReturns.some((p) => p.ambiguous) ? '; ' : ', ';
-        const list = s.heavyReturns
-          .map((p) => {
-            const base = `${p.tool} (${fmtBytes(p.bytes)})`;
-            if (p.ambiguous && Array.isArray(p.candidates) && p.candidates.length > 0) {
-              return `${base}: ${p.candidates.join(', ')}`;
-            }
-            return base;
-          })
-          .join(sep);
-        extra += `<div class="tt-note">Top payloads: ${esc(list)}</div>`;
-      }
-      return `<div class="tt-head"><span>Step #${s.turnNum}${compactNote}</span><span class="muted">${esc(clock)}</span></div>
-        <div class="tt-row"><span class="tt-k">Total context</span><span class="tt-v">${fmtExact(s.totalContext)}</span></div>
-        <div class="tt-row"><span class="tt-k"><span class="sub-dot cached"></span>Cached</span><span class="tt-v">${fmtExact(s.cacheReadTokens)} (${s.cacheHitPct.toFixed(1)}%)</span></div>
-        <div class="tt-row"><span class="tt-k"><span class="sub-dot fresh"></span>Fresh (Uncached)</span><span class="tt-v">${fmtExact(s.freshTokens)} (${freshPct}%)</span></div>
-        <div class="tt-row"><span class="tt-k">Step Δ</span><span class="tt-v">${fmtSignedExact(s.delta)}</span></div>
-        <div class="tt-row"><span class="tt-k">Output</span><span class="tt-v">${fmtExact(s.outputTokens)}</span></div>${extra}`;
-    }
-
-    function buildHitBadgeTooltip(s) {
-      const freshPct = s.totalContext > 0 ? (100 - s.cacheHitPct).toFixed(1) : '0.0';
-      return `<div class="tt-head"><span>Step #${s.turnNum} Cache Hit</span><span>${s.cacheHitPct.toFixed(1)}%</span></div>
-        <div class="tt-row"><span class="tt-k"><span class="sub-dot cached"></span>Cached read</span><span class="tt-v">${fmtExact(s.cacheReadTokens)}</span></div>
-        <div class="tt-row"><span class="tt-k"><span class="sub-dot fresh"></span>Fresh (Uncached)</span><span class="tt-v">${fmtExact(s.freshTokens)} (${freshPct}%)</span></div>
-        <div class="tt-row"><span class="tt-k">Total input</span><span class="tt-v">${fmtExact(s.totalContext)}</span></div>
-        <div class="tt-note">Percentage of this step's prompt input served from cache.</div>`;
-    }
-
-    function buildMediaTooltip(s) {
-      const types = s.mediaTypes?.length ? s.mediaTypes.join(', ') : 'multimodal attachment';
-      return `<div class="tt-head"><span>Step #${s.turnNum} Media</span><span>${s.mediaCount} item${s.mediaCount === 1 ? '' : 's'}</span></div>
-        <div class="tt-row"><span class="tt-k">Types</span><span class="tt-v">${esc(types)}</span></div>
-        <div class="tt-row"><span class="tt-k">Step Δ (all inputs)</span><span class="tt-v">${fmtSignedExact(s.delta)}</span></div>
-        <div class="tt-note">Antigravity transcripts log aggregate input/cache/output tokens only (no separate tool or image token split). Use Step Δ to gauge image &amp; tool impact.</div>`;
-    }
-
-    function buildPayloadTooltip(s) {
-      if (!s?.heavyReturns?.length) return '';
-      const rows = s.heavyReturns
-        .map((p) => {
-          let html = `<div class="tt-row"><span class="tt-k">${esc(p.tool)}</span><span class="tt-v">${fmtBytes(p.bytes)}</span></div>`;
-          if (p.ambiguous && Array.isArray(p.candidates) && p.candidates.length > 0) {
-            html += `<div class="tt-note" style="border:0;margin-top:1px;padding-top:0">Candidate actions: ${esc(p.candidates.join(', '))}</div>`;
-          }
-          return html;
-        })
-        .join('');
-      return `<div class="tt-head"><span>Step #${s.turnNum} Heavy Payloads</span><span>${fmtBytes(s.incomingBytes)}</span></div>
-        ${rows}
-        <div class="tt-note">Raw text size of tool returns received right before this step (4 KB text ≈ 1k tokens).</div>`;
-    }
-
-    function buildMediaSummaryTooltip() {
-      if (!lastSnap?.totals) return '';
-      return `<div class="tt-head"><span>Multimodal &amp; Tool Signals</span><span>${lastSnap.totals.mediaItems} media</span></div>
-        <div class="tt-row"><span class="tt-k">Steps with media</span><span class="tt-v">${lastSnap.totals.mediaSteps}</span></div>
-        <div class="tt-row"><span class="tt-k">Tool calls / returns</span><span class="tt-v">${lastSnap.totals.toolCalls} / ${lastSnap.totals.toolReturns}</span></div>
-        <div class="tt-note">Antigravity transcripts do not expose separate tool_tokens or multimodal_tokens counters — check Step Δ on media-tagged steps to spot visual token spikes.</div>`;
-    }
-
-    function buildSubagentsTooltip() {
-      const sub = lastSnap?.subagents;
-      if (!sub || !sub.count) return '';
-      const allItems = Array.isArray(sub.items) ? sub.items : [];
-      const items = allItems.slice(0, 6);
-      const totalInput = Number(sub.totalInput) || 0;
-      const cacheHitPct = Number(sub.cacheHitPct) || 0;
-      const steps = Number(sub.steps) || 0;
-      const output = Number(sub.output) || 0;
-      const hasUnreadable = allItems.some((it) => Boolean(it?.unreadable));
-
-      const listHtml = items
-        .map((it) => {
-          if (!it || typeof it !== 'object') return '';
-          const label = it.role ? String(it.role) : it.id ? String(it.id).slice(0, 8) : 'Helper';
-          const itSteps = Number(it.steps) || 0;
-          const itInput = Number(it.totalInput) || 0;
-          const itHit = Number(it.cacheHitPct) || 0;
-          let right;
-          if (it.unreadable) {
-            right = it.errorCode ? `Unreadable (${it.errorCode})` : 'Unreadable';
-          } else if (itSteps > 0) {
-            right = `${fmtTokens(itInput)} · ${itHit.toFixed(0)}%`;
-          } else {
-            right = it.modelLabel || 'Pending';
-          }
-          return `<div class="tt-row"><span class="tt-k">${esc(label)}</span><span class="tt-v">${esc(right)}</span></div>`;
-        })
-        .join('');
-      const listHeader = listHtml
-        ? '<div class="tt-note" style="margin-bottom:3px">Child transcripts in this session:</div>'
-        : '';
-      const more = allItems.length > items.length
-        ? `<div class="tt-note">+${allItems.length - items.length} more subagent${allItems.length - items.length === 1 ? '' : 's'}</div>`
-        : '';
-      const unreadableNote = hasUnreadable
-        ? '<div class="tt-note">Unreadable helper transcripts are excluded from subagent totals.</div>'
-        : '';
-      const truncNote = sub.truncated
-        ? `<div class="tt-note">Stopped at ${sub.count} helper cap to keep polling fast.</div>`
-        : '';
-      return `<div class="tt-head"><span>Subagents (${sub.count}${sub.truncated ? '+' : ''})</span><span>${fmtTokens(totalInput)} in</span></div>
-        <div class="tt-row"><span class="tt-k">Combined cache hit</span><span class="tt-v">${cacheHitPct.toFixed(1)}%</span></div>
-        <div class="tt-row"><span class="tt-k">Steps / Output</span><span class="tt-v">${steps} / ${fmtTokens(output)}</span></div>
-        ${listHeader}${listHtml}${more}${unreadableNote}${truncNote}`;
-    }
-
     function buildTooltipHtml(target) {
       const key = target.dataset?.tt;
       if (!key) return '';
@@ -524,36 +299,9 @@
         const thresholds = chartGuides.resolveGuideThresholds(lastSnap);
         return chartGuides.buildGuideTooltipHtml(key, lastSnap, thresholds);
       }
-      if (key === 'ctx-limit') return buildCtxLimitTooltip();
-      if (key === 'last-cached') return buildSplitTooltip('last', 'cached');
-      if (key === 'last-fresh') return buildSplitTooltip('last', 'fresh');
-      if (key === 'sess-cached') return buildSplitTooltip('sess', 'cached');
-      if (key === 'sess-fresh') return buildSplitTooltip('sess', 'fresh');
-      if (key === 'media-summary') return buildMediaSummaryTooltip();
-      if (key === 'subagents') return buildSubagentsTooltip();
-      if (key === 'bar') {
-        const s = stepByTurn.get(Number(target.dataset.turn));
-        return s ? buildStepChartTooltip(s) : '';
-      }
-      if (key === 'hit') {
-        const s = stepByTurn.get(Number(target.dataset.turn));
-        return s ? buildHitBadgeTooltip(s) : '';
-      }
-      if (key === 'media') {
-        const s = stepByTurn.get(Number(target.dataset.turn));
-        return s ? buildMediaTooltip(s) : '';
-      }
-      if (key === 'payload') {
-        const s = stepByTurn.get(Number(target.dataset.turn));
-        return s ? buildPayloadTooltip(s) : '';
-      }
-      if (key === 'tools-more') {
-        const s = stepByTurn.get(Number(target.dataset.turn));
-        if (!s) return '';
-        return `<div class="tt-head"><span>Step #${s.turnNum} Tools</span><span>${s.toolsCount}</span></div>
-          <div class="tt-note" style="border:0;margin:0;padding:0">${esc(s.tools.join(', '))}${s.toolsCount > s.tools.length ? ` (+${s.toolsCount - s.tools.length} more)` : ''}</div>`;
-      }
-      return '';
+      if (!calmSummary?.buildTooltipHtml) return '';
+      const step = target.dataset?.turn != null ? stepByTurn.get(Number(target.dataset.turn)) : undefined;
+      return calmSummary.buildTooltipHtml(key, { snap: lastSnap, step, doc });
     }
 
     function showTooltipFor(target, clientX, clientY, trigger) {
@@ -768,9 +516,17 @@
 
     function jumpToStep(turnNum) {
       if (!lastSnap?.steps?.length) return;
+      let needRender = false;
+      if (!repliesOpen) {
+        repliesOpen = true;
+        needRender = true;
+      }
       let row = doc.querySelector(`.step-row[data-turn="${turnNum}"]`);
       if (!row && !showAllSteps && lastSnap.steps.length > 20) {
         showAllSteps = true;
+        needRender = true;
+      }
+      if (needRender) {
         reconcilingDom = true;
         try {
           renderSteps(lastSnap.steps);
@@ -782,7 +538,8 @@
       if (!row) return;
       clearStepHighlights();
       row.classList.add('step-highlight');
-      row.scrollIntoView?.({ block: 'nearest', behavior: 'smooth' });
+      const reducedMotion = Boolean(win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+      row.scrollIntoView?.({ block: 'nearest', behavior: reducedMotion ? 'auto' : 'smooth' });
       highlightTimer = setT(() => {
         if (!destroyed) row.classList.remove('step-highlight');
       }, 1600);
@@ -801,6 +558,20 @@
       jumpToStep(Number(bar.dataset.turn));
     }
 
+    function onRepliesToggleClick() {
+      if (!lastSnap?.steps?.length) return;
+      const prevFocusDesc = captureFocusDesc();
+      repliesOpen = !repliesOpen;
+      reconcilingDom = true;
+      try {
+        renderSteps(lastSnap.steps);
+      } finally {
+        reconcilingDom = false;
+      }
+      restoreFocusIfNeeded(prevFocusDesc);
+      syncActiveTooltip();
+    }
+
     function onStepsToggleClick() {
       if (!lastSnap?.steps?.length) return;
       const prevFocusDesc = captureFocusDesc();
@@ -816,106 +587,7 @@
     }
 
     function renderFreshness() {
-      const statusEl = $('timer-status');
-      const clockEl = $('timer-clock');
-      const barEl = $('timer-bar');
-      if (!statusEl || !clockEl || !barEl) return;
-      if (!lastSnap?.latest?.createdAt) {
-        statusEl.textContent = '—';
-        statusEl.className = 'timer-status';
-        clockEl.textContent = '—';
-        barEl.style.width = '0%';
-        return;
-      }
-
-      const elapsedSec = Math.max(0, (now() - new Date(lastSnap.latest.createdAt).getTime()) / 1000);
-      const modelStr = String(lastSnap.model || '').toLowerCase();
-      const family =
-        lastSnap.modelFamily ||
-        (modelStr.includes('claude') ? 'claude' : modelStr.includes('gemini') ? 'gemini' : 'unknown');
-
-      if (family === 'claude') {
-        // Claude has a strict 5-minute prompt-cache TTL.
-        const ttl = 300;
-        const left = Math.max(0, ttl - elapsedSec);
-        if (left > 0) {
-          const pct = (left / ttl) * 100;
-          const cls = left > 60 ? 'hot' : 'warm';
-          statusEl.textContent = left > 60 ? 'Hot (5m TTL)' : 'Expiring soon';
-          statusEl.className = `timer-status ${cls}`;
-          clockEl.textContent = `${fmtDuration(left)} left`;
-          barEl.style.width = `${pct.toFixed(1)}%`;
-          barEl.className = `timer-fill ${cls === 'warm' ? 'warm' : ''}`;
-        } else {
-          statusEl.textContent = 'Expired · Cold';
-          statusEl.className = 'timer-status';
-          clockEl.textContent = `${fmtDuration(elapsedSec)} ago`;
-          barEl.style.width = '0%';
-          barEl.className = 'timer-fill cold';
-        }
-        return;
-      }
-
-      if (family === 'openai') {
-        clockEl.textContent = `${fmtDuration(elapsedSec)} ago`;
-        if (elapsedSec < 300) {
-          const pct = 100 - (elapsedSec / 300) * 30;
-          statusEl.textContent = 'Hot (~5m window)';
-          statusEl.className = 'timer-status hot';
-          barEl.style.width = `${pct.toFixed(1)}%`;
-          barEl.className = 'timer-fill';
-        } else if (elapsedSec < 600) {
-          const pct = Math.max(8, 70 - ((elapsedSec - 300) / 300) * 62);
-          statusEl.textContent = 'Warm (5–10m)';
-          statusEl.className = 'timer-status warm';
-          barEl.style.width = `${pct.toFixed(1)}%`;
-          barEl.className = 'timer-fill warm';
-        } else {
-          statusEl.textContent = 'Likely cold';
-          statusEl.className = 'timer-status';
-          barEl.style.width = '0%';
-          barEl.className = 'timer-fill cold';
-        }
-        return;
-      }
-
-      if (family === 'gemini') {
-        // Gemini uses implicit caching (empirical: 0-2m ~95%+ hot, 2-30m ~60% warm, 30m+ likely cold).
-        clockEl.textContent = `${fmtDuration(elapsedSec)} ago`;
-        if (elapsedSec < 120) {
-          const pct = 100 - (elapsedSec / 120) * 20;
-          statusEl.textContent = 'Hot (~95%+ hit)';
-          statusEl.className = 'timer-status hot';
-          barEl.style.width = `${pct.toFixed(1)}%`;
-          barEl.className = 'timer-fill';
-        } else if (elapsedSec < 1800) {
-          const pct = Math.max(6, 80 - ((elapsedSec - 120) / (1800 - 120)) * 74);
-          statusEl.textContent = 'Warm (~60% · implicit)';
-          statusEl.className = 'timer-status warm';
-          barEl.style.width = `${pct.toFixed(1)}%`;
-          barEl.className = 'timer-fill warm';
-        } else {
-          statusEl.textContent = 'Likely cold';
-          statusEl.className = 'timer-status';
-          barEl.style.width = '0%';
-          barEl.className = 'timer-fill cold';
-        }
-        return;
-      }
-
-      // Generic fallback for unknown model families.
-      clockEl.textContent = `${fmtDuration(elapsedSec)} ago`;
-      if (elapsedSec < 300) {
-        statusEl.textContent = 'Active';
-        statusEl.className = 'timer-status hot';
-        barEl.style.width = '75%';
-        barEl.className = 'timer-fill';
-      } else {
-        statusEl.textContent = 'Idle';
-        statusEl.className = 'timer-status';
-        barEl.style.width = '0%';
-        barEl.className = 'timer-fill cold';
-      }
+      calmSummary?.renderFreshness?.(doc, lastSnap, now());
     }
 
     function createBarNode() {
@@ -935,12 +607,12 @@
 
       const stackEl = doc.createElement('div');
       stackEl.className = 'bar-stack';
-      const cachedEl = doc.createElement('div');
-      cachedEl.className = 'seg-cached';
+      const reusedEl = doc.createElement('div');
+      reusedEl.className = 'seg-reused';
       const freshEl = doc.createElement('div');
       freshEl.className = 'seg-fresh';
 
-      stackEl.appendChild(cachedEl);
+      stackEl.appendChild(reusedEl);
       stackEl.appendChild(freshEl);
       col.appendChild(stackEl);
 
@@ -949,7 +621,7 @@
         compactedDot,
         switchDot,
         stackEl,
-        cachedEl,
+        reusedEl,
         freshEl,
       });
       return col;
@@ -958,17 +630,17 @@
     function updateBarNode(col, s, scaleMax) {
       const parts = barParts.get(col);
       const totalH = Math.max(3, Math.min(100, (s.totalContext / scaleMax) * 100));
-      const cachedShare = s.totalContext > 0 ? (s.cacheReadTokens / s.totalContext) * 100 : 0;
-      const freshShare = 100 - cachedShare;
+      const reusedShare = s.totalContext > 0 ? (s.cacheReadTokens / s.totalContext) * 100 : 0;
+      const freshShare = 100 - reusedShare;
 
       col.classList.toggle('compacted-bar', Boolean(s.compacted));
       col.classList.toggle('switch-bar', Boolean(s.modelSwitched));
       const turnStr = String(s.turnNum);
       if (col.dataset.turn !== turnStr) col.dataset.turn = turnStr;
-      const label = `Step ${s.turnNum}: ${fmtExact(s.totalContext)} tokens, ${s.cacheHitPct}% cache hit`;
+      const label = `Reply ${s.turnNum}: ${fmtExact(s.totalContext)} tokens, ${s.cacheHitPct}% reused`;
       if (col.getAttribute('aria-label') !== label) col.setAttribute('aria-label', label);
 
-      const { markersEl, compactedDot, switchDot, stackEl, cachedEl, freshEl } = parts;
+      const { markersEl, compactedDot, switchDot, stackEl, reusedEl, freshEl } = parts;
       if (s.compacted || s.modelSwitched) {
         if (markersEl.parentNode !== col) col.insertBefore(markersEl, stackEl);
         if (s.compacted) {
@@ -988,7 +660,7 @@
       }
 
       stackEl.style.height = `${totalH.toFixed(2)}%`;
-      cachedEl.style.height = `${cachedShare.toFixed(2)}%`;
+      reusedEl.style.height = `${reusedShare.toFixed(2)}%`;
       freshEl.style.height = `${freshShare.toFixed(2)}%`;
     }
 
@@ -1012,8 +684,8 @@
       const scaleMax = layout
         ? layout.scaleMax
         : niceScaleMax(Math.max(...chartSteps.map((s) => s.totalContext), 1));
-      yMaxEl.textContent = fmtTokens(scaleMax);
-      yMidEl.textContent = fmtTokens(scaleMax / 2);
+      yMaxEl.textContent = fmtGuideTokens(scaleMax);
+      yMidEl.textContent = fmtGuideTokens(scaleMax / 2);
 
       reconcileChildren(
         wrap,
@@ -1025,8 +697,8 @@
 
       const first = chartSteps[0].turnNum;
       const last = chartSteps[chartSteps.length - 1].turnNum;
-      const leftText = `Step #${first}`;
-      const rightText = first === last ? 'click bar to jump' : `Step #${last}`;
+      const leftText = `Reply #${first}`;
+      const rightText = first === last ? 'click bar to jump' : `Reply #${last}`;
       if (xAxisEl.children.length !== 2) {
         xAxisEl.textContent = '';
         xAxisEl.appendChild(doc.createElement('span'));
@@ -1038,71 +710,6 @@
       if (chartGuides && layout && thresholds) {
         chartGuides.renderChartGuides(doc, layout, thresholds);
       }
-    }
-
-    function buildStepChips(s) {
-      const chips = [];
-      if (s.compacted) {
-        chips.push({ key: 'compacted', cls: 'sig-chip compacted', text: 'Compacted' });
-      }
-      if (s.modelSwitched) {
-        chips.push({
-          key: 'switch',
-          cls: 'sig-chip switch',
-          text: `⇄ ${s.modelLabel}`,
-          title: `Switched from ${s.prevModelLabel}`,
-        });
-      }
-      if (s.mediaCount > 0) {
-        const label = s.mediaCount === 1 ? '1 media' : `${s.mediaCount} media`;
-        chips.push({
-          key: 'media',
-          cls: 'sig-chip media',
-          text: `🖼 ${label}`,
-          tt: 'media',
-          turn: String(s.turnNum),
-        });
-      }
-      if (s.heavyReturns?.length > 0 && s.delta >= 5_000) {
-        const top = s.heavyReturns.slice(0, 2);
-        for (let idx = 0; idx < top.length; idx++) {
-          const p = top[idx];
-          chips.push({
-            key: `payload-${idx}`,
-            cls: 'sig-chip payload',
-            text: `📦 ${p.tool} ${fmtBytes(p.bytes)}`,
-            tt: 'payload',
-            turn: String(s.turnNum),
-            ttIdx: String(idx),
-          });
-        }
-      }
-      if (s.toolReturnsCount > 0) {
-        const label = s.toolReturnsCount === 1 ? '1 return' : `${s.toolReturnsCount} returns`;
-        chips.push({ key: 'returns', cls: 'sig-chip returns', text: `↳ ${label}` });
-      }
-      if (s.toolsCount > 0) {
-        const shown = s.tools.slice(0, 3);
-        for (let idx = 0; idx < shown.length; idx++) {
-          chips.push({
-            key: `tool-${idx}`,
-            cls: 'sig-chip',
-            text: shown[idx],
-            title: shown[idx],
-          });
-        }
-        const extra = s.toolsCount - shown.length;
-        if (extra > 0) {
-          chips.push({
-            key: 'tools-more',
-            cls: 'sig-chip',
-            text: `+${extra} more`,
-            tt: 'tools-more',
-            turn: String(s.turnNum),
-          });
-        }
-      }
-      return chips;
     }
 
     function createChipNode() {
@@ -1150,7 +757,7 @@
       const deltaEl = doc.createElement('span');
       deltaEl.className = 'step-delta';
       const clockEl = doc.createElement('span');
-      clockEl.className = 'muted small';
+      clockEl.className = 'small muted';
 
       headLeft.appendChild(numEl);
       headLeft.appendChild(totalEl);
@@ -1202,17 +809,15 @@
       const numText = `#${s.turnNum}`;
       if (parts.numEl.textContent !== numText) parts.numEl.textContent = numText;
 
-      const totalText = fmtTokens(s.totalContext);
+      const totalText = fmtGuideTokens(s.totalContext);
       if (parts.totalEl.textContent !== totalText) parts.totalEl.textContent = totalText;
 
-      const deltaStr = s.turnNum > 1 ? `(${fmtSignedTokens(s.delta)})` : '';
-      if (deltaStr) {
-        let deltaCls = 'step-delta';
-        if (s.compacted) deltaCls += ' delta-compact';
-        else if (s.delta >= 50_000) deltaCls += ' delta-danger';
-        else if (s.delta >= 20_000) deltaCls += ' delta-warn';
-        if (parts.deltaEl.className !== deltaCls) parts.deltaEl.className = deltaCls;
-        if (parts.deltaEl.textContent !== deltaStr) parts.deltaEl.textContent = deltaStr;
+      const deltaInfo = calmSummary?.formatStepDelta
+        ? calmSummary.formatStepDelta(s)
+        : { text: '', cls: 'step-delta' };
+      if (deltaInfo.text) {
+        if (parts.deltaEl.className !== deltaInfo.cls) parts.deltaEl.className = deltaInfo.cls;
+        if (parts.deltaEl.textContent !== deltaInfo.text) parts.deltaEl.textContent = deltaInfo.text;
         if (parts.deltaEl.parentNode !== parts.headLeft) {
           parts.headLeft.insertBefore(parts.deltaEl, parts.clockEl);
         }
@@ -1223,21 +828,25 @@
       const clockText = fmtClock(s.createdAt);
       if (parts.clockEl.textContent !== clockText) parts.clockEl.textContent = clockText;
 
-      const hitCls = cacheTier(s.cacheHitPct);
-      const fullHitCls = `hit-badge ${hitCls}`;
-      if (parts.hitEl.className !== fullHitCls) parts.hitEl.className = fullHitCls;
+      const hitInfo = calmSummary?.formatHitBadge
+        ? calmSummary.formatHitBadge(s)
+        : { text: `${(Number(s.cacheHitPct) || 0).toFixed(0)}% reused`, cls: 'hit-badge cold' };
+      if (parts.hitEl.className !== hitInfo.cls) parts.hitEl.className = hitInfo.cls;
       if (parts.hitEl.dataset.turn !== turnStr) parts.hitEl.dataset.turn = turnStr;
-      const hitText = `${s.cacheHitPct.toFixed(1)}%`;
-      if (parts.hitEl.textContent !== hitText) parts.hitEl.textContent = hitText;
+      if (parts.hitEl.textContent !== hitInfo.text) parts.hitEl.textContent = hitInfo.text;
 
-      const cachedText = `${fmtTokens(s.cacheReadTokens)} cached`;
-      const freshText = `· ${fmtTokens(s.freshTokens)} fresh`;
-      const outText = `· ${fmtTokens(s.outputTokens)} out`;
-      if (parts.cachedEl.textContent !== cachedText) parts.cachedEl.textContent = cachedText;
-      if (parts.freshEl.textContent !== freshText) parts.freshEl.textContent = freshText;
-      if (parts.outEl.textContent !== outText) parts.outEl.textContent = outText;
+      const metricsInfo = calmSummary?.formatStepMetrics
+        ? calmSummary.formatStepMetrics(s)
+        : {
+            reused: `${fmtGuideTokens(s.cacheReadTokens)} reused`,
+            fresh: ` · ${fmtGuideTokens(s.freshTokens)} new`,
+            out: ` · ${fmtGuideTokens(s.outputTokens)} reply`,
+          };
+      if (parts.cachedEl.textContent !== metricsInfo.reused) parts.cachedEl.textContent = metricsInfo.reused;
+      if (parts.freshEl.textContent !== metricsInfo.fresh) parts.freshEl.textContent = metricsInfo.fresh;
+      if (parts.outEl.textContent !== metricsInfo.out) parts.outEl.textContent = metricsInfo.out;
 
-      const chips = buildStepChips(s);
+      const chips = calmSummary?.buildStepChips ? calmSummary.buildStepChips(s) : [];
       if (chips.length > 0) {
         if (parts.signalsEl.parentNode !== row) row.appendChild(parts.signalsEl);
         reconcileChildren(parts.signalsEl, chips, (c) => c.key, createChipNode, updateChipNode);
@@ -1250,18 +859,34 @@
     function renderSteps(steps) {
       const list = $('steps-list');
       const toggleBtn = $('steps-toggle');
+      const repliesMeta = $('replies-meta');
+      const repliesToggle = $('replies-toggle');
+      const stepsBody = $('steps-body');
+
       const safeSteps = Array.isArray(steps) ? steps : [];
       const reversed = [...safeSteps].reverse();
       const totalCount = lastSnap?.modelSteps || safeSteps.length;
       const limit = showAllSteps ? reversed.length : 20;
       const recent = reversed.slice(0, limit);
 
-      $('steps-count').textContent = `Showing ${recent.length} of ${totalCount} · Cache Hit %`;
-      if (reversed.length > 20) {
-        toggleBtn.classList.remove('hidden');
-        toggleBtn.textContent = showAllSteps ? 'Show 20' : `Show all (${reversed.length})`;
-      } else {
-        toggleBtn.classList.add('hidden');
+      if (repliesMeta) {
+        const metaText = `(${totalCount})`;
+        if (repliesMeta.textContent !== metaText) repliesMeta.textContent = metaText;
+      }
+      if (repliesToggle) {
+        const label = repliesOpen ? 'Hide' : 'Show';
+        if (repliesToggle.textContent !== label) repliesToggle.textContent = label;
+        repliesToggle.setAttribute('aria-expanded', String(repliesOpen));
+      }
+      stepsBody?.classList.toggle('hidden', !repliesOpen);
+
+      if (toggleBtn) {
+        if (reversed.length > 20) {
+          toggleBtn.classList.remove('hidden');
+          toggleBtn.textContent = showAllSteps ? 'Show 20' : `Show all (${reversed.length})`;
+        } else {
+          toggleBtn.classList.add('hidden');
+        }
       }
 
       reconcileChildren(
@@ -1273,12 +898,8 @@
       );
     }
 
-    function renderSplitSub(el, cachedTok, freshTok) {
-      el.innerHTML = `<span class="sub-pair"><span class="sub-dot cached"></span>${fmtTokens(cachedTok)} cached</span><span class="sub-pair"><span class="sub-dot fresh"></span>${fmtTokens(freshTok)} fresh</span>`;
-    }
-
-    function applySnapshotRender(snap, nextConvId, convSwitched) {
-      const prevFocusDesc = !convSwitched && snap.hasData ? captureFocusDesc() : null;
+    function applySnapshotRender(snap, nextConvId) {
+      const prevFocusDesc = snap.hasData ? captureFocusDesc() : null;
 
       lastSnap = snap;
       stepByTurn.clear();
@@ -1299,6 +920,7 @@
 
       const emptyCard = $('empty-state');
       const emptyIcon = emptyCard?.querySelector('.empty-icon');
+      const emptyDetail = $('empty-error-detail');
 
       if (!snap.hasData) {
         $('dashboard').classList.add('hidden');
@@ -1318,20 +940,39 @@
           $('model-badge').textContent = 'Read error';
           if (emptyIcon) emptyIcon.textContent = '⚠';
           $('empty-heading').textContent = 'Could not read conversation log';
-          const codeHint = snap.errorCode ? ` (${snap.errorCode})` : '';
-          $('empty-sub').textContent = `The conversation transcript exists on disk, but Context Monitor cannot read it${codeHint}. Check file permissions and readings will resume automatically once it is readable.`;
+          $('empty-sub').textContent =
+            'The local transcript exists on disk, but Context Monitor cannot read it cleanly. Check file permissions and readings will resume automatically once readable.';
+          if (emptyDetail) {
+            if (snap.errorCode) {
+              emptyDetail.textContent = snap.errorCode;
+              emptyDetail.classList.remove('hidden');
+            } else {
+              emptyDetail.textContent = '';
+              emptyDetail.classList.add('hidden');
+            }
+          }
         } else if (snap.reason === 'no_conversation') {
           emptyCard.classList.remove('is-error');
           $('model-badge').textContent = 'Idle';
           if (emptyIcon) emptyIcon.textContent = '◎';
           $('empty-heading').textContent = 'No conversation selected';
-          $('empty-sub').textContent = 'Open any conversation and this panel will automatically track its live context and cache hit rate.';
+          $('empty-sub').textContent =
+            'Open any conversation and this panel will track its chat space and fast memory automatically.';
+          if (emptyDetail) {
+            emptyDetail.textContent = '';
+            emptyDetail.classList.add('hidden');
+          }
         } else {
           emptyCard.classList.remove('is-error');
           $('model-badge').textContent = 'Idle';
           if (emptyIcon) emptyIcon.textContent = '◎';
-          $('empty-heading').textContent = 'Waiting for first turn';
-          $('empty-sub').textContent = 'Context size and prompt-cache hits will appear here automatically as soon as the model responds in this conversation.';
+          $('empty-heading').textContent = 'Waiting for first reply';
+          $('empty-sub').textContent =
+            'Chat space and fast-memory status will appear automatically as soon as the model responds.';
+          if (emptyDetail) {
+            emptyDetail.textContent = '';
+            emptyDetail.classList.add('hidden');
+          }
         }
         return;
       }
@@ -1339,99 +980,16 @@
       renderedConvId = nextConvId;
       emptyCard.classList.remove('is-error');
       emptyCard.classList.add('hidden');
+      if (emptyDetail) {
+        emptyDetail.textContent = '';
+        emptyDetail.classList.add('hidden');
+      }
       $('dashboard').classList.remove('hidden');
 
       $('model-badge').textContent = snap.modelLabel || snap.model || 'Model';
 
-      // Context usage hero
-      const fill = Math.min(100, Math.max(0, Number(snap.fillPct) || 0));
-      $('ctx-current').textContent = fmtTokens(snap.currentContext);
-      $('ctx-limit').textContent = `/ ${fmtTokens(snap.contextWindow)} tokens`;
-
-      const pctEl = $('ctx-pct');
-      pctEl.textContent = `${fill.toFixed(1)}%`;
-      pctEl.className = `pct-pill ${fill >= 80 ? 'danger' : fill >= 60 ? 'warn' : ''}`;
-
-      const barEl = $('ctx-bar');
-      barEl.style.width = `${Math.max(fill, 1)}%`;
-      barEl.className = `bar-fill ${fill >= 80 ? 'danger' : fill >= 60 ? 'warn' : ''}`;
-
-      const latest = snap.latest;
-      const deltaEl = $('delta-chip');
-      deltaEl.textContent = fmtDelta(latest.delta, latest.compacted);
-      deltaEl.className = `delta-chip ${latest.compacted ? 'compacted' : ''}`;
-
-      $('ctx-breakdown').textContent = `${fmtTokens(latest.cacheReadTokens)} cached + ${fmtTokens(latest.freshTokens)} fresh`;
-      const headroomParts = [];
-      if (typeof snap.remainingTokens === 'number') {
-        let hr = `${fmtTokens(snap.remainingTokens)} left`;
-        if (snap.estStepsLeft != null && snap.estStepsLeft > 0 && snap.estStepsLeft <= 500) {
-          hr += ` · ~${snap.estStepsLeft} steps`;
-        }
-        headroomParts.push(hr);
-      }
-      $('headroom-badge').textContent = headroomParts.join('');
-      $('compactions-badge').textContent = snap.compactions > 0
-        ? `${snap.compactions} compaction${snap.compactions === 1 ? '' : 's'}`
-        : '';
-
-      // Last step cache card
-      const lastHit = latest.cacheHitPct;
-      $('last-cache-pct').textContent = `${lastHit.toFixed(1)}%`;
-      const tagEl = $('cache-state-tag');
-      const tier = cacheTier(lastHit);
-      if (tier === 'good') {
-        tagEl.textContent = 'Warm hit';
-        tagEl.className = 'mini-tag';
-      } else if (tier === 'mid') {
-        tagEl.textContent = 'Partial';
-        tagEl.className = 'mini-tag warn';
-      } else {
-        tagEl.textContent = 'Cold';
-        tagEl.className = 'mini-tag cold';
-      }
-      const splitCachedEl = $('split-cached');
-      const splitFreshEl = $('split-fresh');
-      splitCachedEl.style.width = `${lastHit}%`;
-      splitFreshEl.style.width = `${100 - lastHit}%`;
-      splitCachedEl.classList.toggle('has-val', latest.cacheReadTokens > 0);
-      splitFreshEl.classList.toggle('has-val', latest.freshTokens > 0);
-      renderSplitSub($('last-cache-sub'), latest.cacheReadTokens, latest.freshTokens);
-
-      // Session cache card
-      const sessHit = snap.totals.sessionCacheHitPct;
-      $('session-cache-pct').textContent = `${sessHit.toFixed(1)}%`;
-      $('warm-tag').textContent = snap.totals.warmCacheHitPct !== null
-        ? `Warm ${snap.totals.warmCacheHitPct.toFixed(0)}%`
-        : 'Turn 1';
-      const sessCachedEl = $('sess-split-cached');
-      const sessFreshEl = $('sess-split-fresh');
-      sessCachedEl.style.width = `${sessHit}%`;
-      sessFreshEl.style.width = `${100 - sessHit}%`;
-      sessCachedEl.classList.toggle('has-val', snap.totals.cacheRead > 0);
-      sessFreshEl.classList.toggle('has-val', snap.totals.freshInput > 0);
-      renderSplitSub($('session-cache-sub'), snap.totals.cacheRead, snap.totals.freshInput);
-
-      // Summary strip
+      calmSummary?.renderSummaryCard?.(doc, snap);
       renderFreshness();
-      $('stat-turns').textContent = `${snap.userTurns} / ${snap.modelSteps}`;
-      $('stat-output').textContent = `${fmtTokens(snap.totals.output)} tok`;
-
-      const mediaWrap = $('stat-media-wrap');
-      if ((snap.totals.mediaItems || 0) > 0) {
-        mediaWrap.classList.remove('hidden');
-        $('stat-media').textContent = String(snap.totals.mediaItems);
-      } else {
-        mediaWrap.classList.add('hidden');
-      }
-
-      const subWrap = $('stat-subagents-wrap');
-      if (snap.subagents?.count > 0) {
-        subWrap.classList.remove('hidden');
-        $('stat-subagents').textContent = `${snap.subagents.count}${snap.subagents.truncated ? '+' : ''} (${fmtTokens(snap.subagents.totalInput)})`;
-      } else {
-        subWrap.classList.add('hidden');
-      }
 
       reconcilingDom = true;
       try {
@@ -1453,18 +1011,19 @@
       const prevLastSnap = lastSnap;
 
       if (convSwitched) {
+        repliesOpen = true;
         showAllSteps = false;
         resetConversationState();
       }
 
       try {
-        applySnapshotRender(snap, nextConvId, convSwitched);
+        applySnapshotRender(snap, nextConvId);
       } catch (err) {
         if (convSwitched || !prevLastSnap) {
           resetConversationState();
         } else {
           try {
-            applySnapshotRender(prevLastSnap, prevConvId, false);
+            applySnapshotRender(prevLastSnap, prevConvId);
           } catch {
             resetConversationState();
           }
@@ -1504,6 +1063,7 @@
           Boolean(renderedConvId && convId !== renderedConvId);
         activeConv = convId;
         etag = '';
+        repliesOpen = true;
         showAllSteps = false;
         clearT(copyTimer);
         copyTimer = 0;
@@ -1618,6 +1178,7 @@
 
     const convBtnEl = $('conv-id');
     const chartWrapEl = $('chart-wrap');
+    const repliesToggleEl = $('replies-toggle');
     const stepsToggleEl = $('steps-toggle');
 
     convBtnEl?.addEventListener('click', copyConvId);
@@ -1630,6 +1191,7 @@
     win.addEventListener('scroll', hideTooltip, true);
     chartWrapEl?.addEventListener('click', onChartClick);
     chartWrapEl?.addEventListener('keydown', onChartKeyDown);
+    repliesToggleEl?.addEventListener('click', onRepliesToggleClick);
     stepsToggleEl?.addEventListener('click', onStepsToggleClick);
     doc.addEventListener('visibilitychange', wakeIfVisible);
     win.addEventListener('focus', wakeIfVisible);
@@ -1668,6 +1230,7 @@
       win.removeEventListener('scroll', hideTooltip, true);
       chartWrapEl?.removeEventListener('click', onChartClick);
       chartWrapEl?.removeEventListener('keydown', onChartKeyDown);
+      repliesToggleEl?.removeEventListener('click', onRepliesToggleClick);
       stepsToggleEl?.removeEventListener('click', onStepsToggleClick);
       doc.removeEventListener('visibilitychange', wakeIfVisible);
       win.removeEventListener('focus', wakeIfVisible);

@@ -6,53 +6,64 @@
   const LEARNED_HEAVY_RATIO = 0.75;
   const STARTER_CAP_RATIO = 0.7;
 
-  function fmtGuideTokens(n) {
-    const raw = Number(n);
-    const v = Number.isFinite(raw) ? Math.max(0, raw) : 0;
-    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
-    if (v >= 10_000) return `${(v / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
-    if (v >= 1_000) return `${(v / 1_000).toFixed(2).replace(/\.00$/, '')}k`;
-    return String(Math.round(v));
-  }
+  const ui = globalThis.__ContextMonitorUiUtils || {};
+  const { fmtGuideTokens, fmtExact, esc, niceScaleMax } = ui;
 
-  function fmtExact(n) {
-    const v = Number(n);
-    return Number.isFinite(v) ? Math.round(v).toLocaleString() : '0';
-  }
-
-  function esc(s) {
-    return String(s ?? '').replace(/[&<>"']/g, (c) => ({
-      '&': '&amp;',
-      '<': '&lt;',
-      '>': '&gt;',
-      '"': '&quot;',
-      "'": '&#39;',
-    }[c]));
-  }
-
-  function niceScaleMax(rawMax) {
-    const v = Math.max(1, Number(rawMax) || 1);
-    const exp = Math.pow(10, Math.floor(Math.log10(v)));
-    const frac = v / exp;
-    let nice;
-    if (frac <= 1) nice = 1;
-    else if (frac <= 1.2) nice = 1.2;
-    else if (frac <= 1.5) nice = 1.5;
-    else if (frac <= 2) nice = 2;
-    else if (frac <= 2.5) nice = 2.5;
-    else if (frac <= 3) nice = 3;
-    else if (frac <= 4) nice = 4;
-    else if (frac <= 5) nice = 5;
-    else if (frac <= 6) nice = 6;
-    else if (frac <= 8) nice = 8;
-    else nice = 10;
-    return nice * exp;
+  function resolveStarterThresholds(contextWindow) {
+    const rawWindow = Number(contextWindow);
+    const safeWindow = Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : 0;
+    const starterCap = safeWindow > 0 ? Math.round(safeWindow * STARTER_CAP_RATIO) : DEFAULT_HEAVY_AT;
+    const heavyAt = Math.min(DEFAULT_HEAVY_AT, starterCap);
+    const heavyBasis =
+      safeWindow > 0 && starterCap < DEFAULT_HEAVY_AT ? 'starter_capped' : 'starter_default';
+    return { heavyAt, heavyBasis, contextWindow: safeWindow };
   }
 
   function resolveGuideThresholds(snap) {
+    if (
+      snap &&
+      typeof snap === 'object' &&
+      !('compactionGuide' in snap) &&
+      ('heavyAt' in snap || 'compactAt' in snap || 'sampleCount' in snap || 'heavyBasis' in snap)
+    ) {
+      const starter = resolveStarterThresholds(snap.contextWindow);
+      const rawCount = Number(snap.sampleCount);
+      const parsedCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
+      const rawCompact = Number(snap.compactAt);
+      const compactAt =
+        parsedCount >= 1 &&
+        snap.compactAt != null &&
+        Number.isFinite(rawCompact) &&
+        rawCompact > 0
+          ? Math.round(rawCompact)
+          : null;
+      const sampleCount = compactAt != null ? parsedCount : 0;
+      const scanState =
+        snap.scanState === 'scanning' || snap.scanState === 'ready' || snap.scanState === 'error'
+          ? snap.scanState
+          : 'ready';
+      let heavyAt = starter.heavyAt;
+      let heavyBasis = starter.heavyBasis;
+      if (compactAt != null) {
+        const rawHeavy = Number(snap.heavyAt);
+        heavyAt =
+          Number.isFinite(rawHeavy) && rawHeavy > 0
+            ? Math.round(rawHeavy)
+            : Math.round(compactAt * LEARNED_HEAVY_RATIO);
+        heavyBasis = 'learned';
+      }
+      return {
+        compactAt,
+        sampleCount,
+        heavyAt,
+        heavyBasis,
+        scanState,
+        contextWindow: starter.contextWindow,
+      };
+    }
+
     const guide = snap?.compactionGuide;
-    const rawWindow = Number(snap?.contextWindow);
-    const contextWindow = Number.isFinite(rawWindow) && rawWindow > 0 ? rawWindow : 0;
+    const starter = resolveStarterThresholds(snap?.contextWindow);
 
     const rawCount = Number(guide?.sampleCount);
     const parsedCount = Number.isFinite(rawCount) && rawCount > 0 ? Math.floor(rawCount) : 0;
@@ -71,34 +82,15 @@
         ? guide.scanState
         : 'ready';
 
-    let heavyAt;
-    let heavyBasis;
+    let heavyAt = starter.heavyAt;
+    let heavyBasis = starter.heavyBasis;
 
     if (compactAt != null) {
       const rawHeavy = Number(guide?.heavyAt);
       heavyAt = Number.isFinite(rawHeavy) && rawHeavy > 0
         ? Math.round(rawHeavy)
         : Math.round(compactAt * LEARNED_HEAVY_RATIO);
-      heavyBasis =
-        guide?.heavyBasis === 'learned' ||
-        guide?.heavyBasis === 'starter_capped' ||
-        guide?.heavyBasis === 'starter_default'
-          ? guide.heavyBasis
-          : 'learned';
-    } else {
-      const starterCap = contextWindow > 0 ? Math.round(contextWindow * STARTER_CAP_RATIO) : DEFAULT_HEAVY_AT;
-      const defaultHeavy = Math.min(DEFAULT_HEAVY_AT, starterCap);
-      const defaultBasis =
-        contextWindow > 0 && starterCap < DEFAULT_HEAVY_AT ? 'starter_capped' : 'starter_default';
-      const rawHeavy = Number(guide?.heavyAt);
-      heavyAt =
-        Number.isFinite(rawHeavy) && rawHeavy > 0 && guide?.heavyBasis !== 'learned'
-          ? Math.round(rawHeavy)
-          : defaultHeavy;
-      heavyBasis =
-        guide?.heavyBasis === 'starter_capped' || guide?.heavyBasis === 'starter_default'
-          ? guide.heavyBasis
-          : defaultBasis;
+      heavyBasis = 'learned';
     }
 
     return {
@@ -107,28 +99,16 @@
       heavyAt,
       heavyBasis,
       scanState,
-      contextWindow,
+      contextWindow: starter.contextWindow,
     };
   }
 
   function computeChartLayout(steps, thresholds) {
-    const resolved =
-      thresholds &&
-      typeof thresholds.heavyAt === 'number' &&
-      Number.isFinite(thresholds.heavyAt) &&
-      thresholds.heavyAt > 0
-        ? thresholds
-        : resolveGuideThresholds(thresholds);
+    const resolved = resolveGuideThresholds(thresholds);
 
     const heavyAt = resolved.heavyAt;
-    const validSample =
-      resolved.sampleCount === undefined ||
-      (Number.isFinite(Number(resolved.sampleCount)) && Number(resolved.sampleCount) >= 1);
-    const rawCompact = Number(resolved.compactAt);
     const compactAt =
-      validSample && resolved.compactAt != null && Number.isFinite(rawCompact) && rawCompact > 0
-        ? rawCompact
-        : null;
+      resolved.sampleCount >= 1 && resolved.compactAt != null ? resolved.compactAt : null;
 
     const chartSteps = Array.isArray(steps) ? steps.slice(-MAX_CHART_STEPS) : [];
     const maxBar = chartSteps.length > 0
@@ -143,24 +123,23 @@
     const heavyPct = includeGuides ? clampPct(heavyAt) : null;
     const compactPct = includeGuides && compactAt != null ? clampPct(compactAt) : null;
 
-    const compactFlipDown = compactPct != null && compactPct >= 86;
+    const gap = compactPct != null && heavyPct != null ? Math.abs(compactPct - heavyPct) : 0;
+    const compactFlipDown = compactPct != null && compactPct >= 81.5;
     const heavyNeedsDown =
       heavyPct != null &&
-      (heavyPct >= 86 ||
+      (heavyPct >= 81.5 ||
         (compactPct != null &&
-          (compactFlipDown
-            ? compactPct - heavyPct < 38
-            : Math.abs(compactPct - heavyPct) < 16)));
+          (compactFlipDown ? gap < 38 : gap < 16)));
     const heavyFlipDown = heavyNeedsDown && heavyPct >= 18;
     const heavyTopPx = heavyFlipDown
       ? compactFlipDown && compactPct != null
-        ? Math.max(3, Math.ceil(24 - (compactPct - heavyPct) * 1.18))
+        ? Math.max(3, Math.ceil(24 - gap * 1.18))
         : 3
       : null;
     const compactBottomPx =
       compactPct != null && !compactFlipDown
-        ? !heavyFlipDown && heavyPct != null && Math.abs(compactPct - heavyPct) < 16
-          ? Math.max(4, Math.ceil(25 - (compactPct - heavyPct) * 1.18))
+        ? !heavyFlipDown && heavyPct != null && gap < 16
+          ? Math.max(4, Math.ceil(25 - gap * 1.18))
           : 4
         : null;
 
@@ -171,6 +150,10 @@
       scaleMax,
       heavyAt,
       compactAt,
+      sampleCount: resolved.sampleCount,
+      heavyBasis: resolved.heavyBasis,
+      scanState: resolved.scanState,
+      contextWindow: resolved.contextWindow,
       heavyPct,
       compactPct,
       heavyFlipDown,
@@ -195,10 +178,9 @@
   function renderChartGuides(doc, layout, thresholds) {
     if (!doc) return;
     const $ = (id) => doc.getElementById(id);
-    const resolved =
-      thresholds && typeof thresholds.heavyAt === 'number'
-        ? thresholds
-        : resolveGuideThresholds(thresholds);
+    const resolved = thresholds
+      ? resolveGuideThresholds(thresholds)
+      : resolveGuideThresholds(layout);
 
     const heavyLine = $('guide-line-heavy');
     const heavyPill = $('guide-pill-heavy');
@@ -211,11 +193,9 @@
     const unlearnedSpan = $('guide-key-unlearned');
     const adviceEl = $('chart-advice');
 
-    const heavyAt = layout?.heavyAt ?? resolved.heavyAt;
-    const compactAt =
-      resolved.sampleCount >= 1 && resolved.compactAt != null
-        ? resolved.compactAt
-        : layout?.compactAt ?? null;
+    const isLearned = resolved.sampleCount >= 1 && resolved.compactAt != null;
+    const heavyAt = isLearned ? (layout?.heavyAt ?? resolved.heavyAt) : resolved.heavyAt;
+    const compactAt = isLearned ? resolved.compactAt : null;
     const heavyLabel = fmtGuideTokens(heavyAt);
     const compactLabel = compactAt != null ? fmtGuideTokens(compactAt) : '';
 
@@ -305,12 +285,15 @@
 
   function buildGuideTooltipHtml(ttKey, snap, thresholds) {
     if (!snap && !thresholds) return '';
-    if (snap && snap.hasData === false && !thresholds) return '';
-    const resolved =
-      thresholds && typeof thresholds.heavyAt === 'number'
-        ? thresholds
-        : resolveGuideThresholds(snap);
-    const contextWindow = Number(resolved.contextWindow ?? snap?.contextWindow) || 0;
+    if (snap && snap.hasData === false) return '';
+    const resolved = thresholds
+      ? resolveGuideThresholds(
+          thresholds.contextWindow == null && snap?.contextWindow != null
+            ? { ...thresholds, contextWindow: snap.contextWindow }
+            : thresholds
+        )
+      : resolveGuideThresholds(snap);
+    const contextWindow = resolved.contextWindow || Number(snap?.contextWindow) || 0;
 
     if (ttKey === 'guide-heavy') {
       const { heavyAt, heavyBasis, compactAt } = resolved;
@@ -332,7 +315,7 @@
 
     if (ttKey === 'guide-compact') {
       const { compactAt, sampleCount } = resolved;
-      if (compactAt == null) return '';
+      if (compactAt == null || sampleCount < 1) return '';
       const sampleText = sampleCount === 1 ? '1 observed chat' : `Median of ${sampleCount} chats`;
       const noteText =
         sampleCount === 1

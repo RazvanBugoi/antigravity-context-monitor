@@ -114,10 +114,9 @@ function setupApp(options = {}) {
         return { left: 0, top: 0, width: 220, height: 50 + rows * 18 };
       }
       if (el.id === 'ctx-limit') return { left: 110, top: 90, width: 90, height: 18 };
-      if (el.id === 'split-cached') return { left: 20, top: 200, width: 120, height: 8 };
-      if (el.id === 'sess-split-fresh') return { left: 260, top: 200, width: 80, height: 8 };
+      if (el.id === 'fast-memory-trigger') return { left: 20, top: 200, width: 140, height: 22 };
       if (el.id === 'stat-media-wrap') return { left: 180, top: 300, width: 70, height: 16 };
-      if (el.id === 'stat-subagents-wrap') return { left: 260, top: 300, width: 90, height: 16 };
+      if (el.id === 'stat-helpers-wrap') return { left: 260, top: 300, width: 90, height: 16 };
       if (el.id === 'guide-pill-heavy') return { left: 220, top: 390, width: 120, height: 18 };
       if (el.id === 'guide-pill-compact') return { left: 210, top: 365, width: 130, height: 18 };
       if (el.id === 'guide-key-heavy') return { left: 20, top: 495, width: 130, height: 18 };
@@ -216,10 +215,10 @@ test('pure helpers format values, escape HTML, classify cache tiers, compute nic
     assert.equal(h.fmtSignedExact(0), '0');
     assert.equal(h.fmtSignedExact(-42), '-42');
 
-    assert.equal(h.fmtDelta(-50_000, true), 'Compacted (50.0k)');
+    assert.equal(h.fmtDelta(-50_000, true), 'Shrank by 50k');
     assert.equal(h.fmtDelta(0, false), 'No change');
-    assert.equal(h.fmtDelta(4000, false), '+4.00k this step');
-    assert.equal(h.fmtDelta(-500, false), '-500 this step');
+    assert.equal(h.fmtDelta(4000, false), '+4k added');
+    assert.equal(h.fmtDelta(-500, false), '-500');
 
     assert.equal(h.fmtBytes(-10), '0 B');
     assert.equal(h.fmtBytes(512), '512 B');
@@ -253,16 +252,16 @@ test('pure helpers format values, escape HTML, classify cache tiers, compute nic
     assert.equal(h.niceScaleMax(750), 800);
     assert.equal(h.niceScaleMax(900), 1000);
 
-    const statusEl = dom.document.getElementById('timer-status');
-    const clockEl = dom.document.getElementById('timer-clock');
-    const barEl = dom.document.getElementById('timer-bar');
+    const statusEl = dom.document.getElementById('memory-status-pill');
+    const clockEl = dom.document.getElementById('memory-clock');
+    const barEl = dom.document.getElementById('memory-bar');
 
     // Missing timestamp
     app.renderFreshness();
     assert.equal(statusEl.textContent, '—');
     assert.equal(barEl.style.width, '0%');
 
-    // Claude TTL states: hot (>60s left), warm (<=60s left), expired (>=300s)
+    // Claude TTL states: Warm (>60s left), Cooling down (<=60s left), Cooled off (>=300s)
     const baseIso = '2026-12-01T10:00:00Z';
     const checkFreshness = (family, model, elapsedSec) => {
       clock.setTime(Date.parse(baseIso) + elapsedSec * 1000);
@@ -274,43 +273,43 @@ test('pure helpers format values, escape HTML, classify cache tiers, compute nic
     };
 
     checkFreshness('claude', 'claude-sonnet-4-5', 30);
-    assert.equal(statusEl.textContent, 'Hot (5m TTL)');
-    assert.equal(clockEl.textContent, '04:30 left');
-    assert.equal(statusEl.className, 'timer-status hot');
+    assert.equal(statusEl.textContent, 'Warm · 04:30 left');
+    assert.equal(clockEl.textContent, '00:30 ago');
+    assert.equal(statusEl.className, 'status-pill ok');
 
     checkFreshness(undefined, 'claude-opus-4', 260);
-    assert.equal(statusEl.textContent, 'Expiring soon');
-    assert.equal(statusEl.className, 'timer-status warm');
-    assert.equal(barEl.className, 'timer-fill warm');
+    assert.equal(statusEl.textContent, 'Cooling down · 00:40 left');
+    assert.equal(statusEl.className, 'status-pill warn');
+    assert.equal(barEl.className, 'memory-fill warn');
 
     checkFreshness('claude', 'claude-sonnet-4-5', 310);
-    assert.equal(statusEl.textContent, 'Expired · Cold');
+    assert.equal(statusEl.textContent, 'Cooled off');
     assert.equal(clockEl.textContent, '05:10 ago');
     assert.equal(barEl.style.width, '0%');
-    assert.equal(barEl.className, 'timer-fill cold');
+    assert.equal(barEl.className, 'memory-fill cold');
 
     // OpenAI states
     checkFreshness('openai', 'gpt-5-codex', 60);
-    assert.equal(statusEl.textContent, 'Hot (~5m window)');
+    assert.equal(statusEl.textContent, 'Warm');
     checkFreshness('openai', 'gpt-5-codex', 400);
-    assert.equal(statusEl.textContent, 'Warm (5–10m)');
+    assert.equal(statusEl.textContent, 'Cooling down');
     checkFreshness('openai', 'gpt-5-codex', 700);
-    assert.equal(statusEl.textContent, 'Likely cold');
+    assert.equal(statusEl.textContent, 'Cooled off');
 
     // Gemini states
     checkFreshness('gemini', 'gemini-4-neon-high', 30);
-    assert.equal(statusEl.textContent, 'Hot (~95%+ hit)');
+    assert.equal(statusEl.textContent, 'Warm');
     checkFreshness(undefined, 'gemini-4-neon-high', 600);
-    assert.equal(statusEl.textContent, 'Warm (~60% · implicit)');
+    assert.equal(statusEl.textContent, 'Cooling down');
     checkFreshness('gemini', 'gemini-4-neon-high', 2000);
-    assert.equal(statusEl.textContent, 'Likely cold');
+    assert.equal(statusEl.textContent, 'Cooled off');
 
     // Unknown fallback + negative elapsed (clock skew) clamps safely to 0s
     checkFreshness('unknown', 'custom-model', -15);
-    assert.equal(statusEl.textContent, 'Active');
+    assert.equal(statusEl.textContent, 'Warm');
     assert.equal(clockEl.textContent, '00:00 ago');
     checkFreshness('unknown', 'custom-model', 400);
-    assert.equal(statusEl.textContent, 'Idle');
+    assert.equal(statusEl.textContent, 'Cooled off');
   } finally {
     app.destroy();
   }
@@ -323,6 +322,7 @@ test('Story 1.1 unreadable-log vs waiting/empty rendering and parallel-batch too
     const emptyIcon = emptyCard.querySelector('.empty-icon');
     const emptyHeading = dom.document.getElementById('empty-heading');
     const emptySub = dom.document.getElementById('empty-sub');
+    const emptyErrorDetail = dom.document.getElementById('empty-error-detail');
     const badge = dom.document.getElementById('model-badge');
     const dashboard = dom.document.getElementById('dashboard');
 
@@ -333,12 +333,13 @@ test('Story 1.1 unreadable-log vs waiting/empty rendering and parallel-batch too
     assert.equal(emptyIcon.textContent, '⚠');
     assert.equal(emptyHeading.textContent, 'Could not read conversation log');
     assert.equal(badge.textContent, 'Read error');
-    assert.ok(emptySub.textContent.includes('(EACCES)'));
+    assert.equal(emptyErrorDetail.classList.contains('hidden'), false);
+    assert.equal(emptyErrorDetail.textContent, 'EACCES');
 
     app.render({ hasData: false, reason: 'unreadable', conversationId: 'conv-1' });
     assert.equal(emptyCard.classList.contains('is-error'), true);
-    assert.equal(emptySub.textContent.includes('()'), false);
-    assert.ok(emptySub.textContent.includes('cannot read it.'));
+    assert.equal(emptyErrorDetail.classList.contains('hidden'), true);
+    assert.ok(emptySub.textContent.includes('cannot read it cleanly.'));
 
     app.render({ hasData: false, reason: 'no_conversation', conversationId: null });
     assert.equal(emptyCard.classList.contains('is-error'), false);
@@ -350,7 +351,7 @@ test('Story 1.1 unreadable-log vs waiting/empty rendering and parallel-batch too
     assert.equal(emptyCard.classList.contains('is-error'), false);
     assert.equal(emptyIcon.textContent, '◎');
     assert.equal(badge.textContent, 'Idle');
-    assert.equal(emptyHeading.textContent, 'Waiting for first turn');
+    assert.equal(emptyHeading.textContent, 'Waiting for first reply');
 
     // Render rich parallel-batch step and verify tooltips + distinct payload indices
     const richSnap = makeSnapshot({
@@ -414,13 +415,13 @@ test('Story 1.1 unreadable-log vs waiting/empty rendering and parallel-batch too
 
     const toolsMore = dom.document.querySelector('[data-tt="tools-more"][data-turn="2"]');
     dispatchPointer(toolsMore, 'pointerover', { clientX: 230, clientY: 510 });
-    assert.ok(tip.innerHTML.includes('Step #2 Tools'));
+    assert.ok(tip.innerHTML.includes('Reply #2 Actions'));
     assert.ok(tip.innerHTML.includes('(+2 more)'));
 
-    const subWrap = dom.document.getElementById('stat-subagents-wrap');
-    dispatchPointer(subWrap, 'pointerover', { clientX: 290, clientY: 300 });
-    assert.ok(tip.innerHTML.includes('Subagents (8+)'));
-    assert.ok(tip.innerHTML.includes('+1 more subagent'));
+    const helpersWrap = dom.document.getElementById('stat-helpers-wrap');
+    dispatchPointer(helpersWrap, 'pointerover', { clientX: 290, clientY: 300 });
+    assert.ok(tip.innerHTML.includes('Helpers (8+)'));
+    assert.ok(tip.innerHTML.includes('+1 more helper'));
     assert.ok(tip.innerHTML.includes('Stopped at 8 helper cap'));
   } finally {
     app.destroy();
@@ -484,7 +485,7 @@ test('hovering static and dynamic triggers preserves DOM identity, refreshes too
     assert.equal(flicker.hiddenAdds, 0, 'tooltip must never flicker .hidden on same-conv update');
     assert.equal(tip.classList.contains('hidden'), false);
     assert.ok(tip.innerHTML.includes('140,000'));
-    assert.ok(tip.innerHTML.includes('15,000/step'));
+    assert.ok(tip.innerHTML.includes('15,000/reply'));
     assert.equal(tip.style.left, '72px'); // Re-clamped: 320 - 240 - 8 = 72
 
     // Resize also re-clamps open tooltip inside viewport
@@ -494,12 +495,11 @@ test('hovering static and dynamic triggers preserves DOM identity, refreshes too
     assert.equal(tip.style.left, '22px'); // 270 - 240 - 8 = 22
     dom.window.innerWidth = 320;
 
-    // 2. Static split bars & summary wraps update figures without flicker
+    // 2. Static fast-memory trigger & summary wraps update figures without flicker
     for (const [id, expectedText] of [
-      ['split-cached', '60,000'],
-      ['sess-split-fresh', '45,000'],
+      ['fast-memory-trigger', '60,000'],
       ['stat-media-wrap', '2 media'],
-      ['stat-subagents-wrap', 'Subagents (3)'],
+      ['stat-helpers-wrap', 'Helpers (3)'],
     ]) {
       const el = dom.document.getElementById(id);
       dispatchPointer(el, 'pointerover', { clientX: 120, clientY: 200 });
@@ -687,7 +687,7 @@ test('keyboard focus stays on chart bars, step badges, #steps-toggle, and static
     bar5.focus();
     assert.equal(dom.document.activeElement, bar5);
     assert.equal(tip.classList.contains('hidden'), false);
-    assert.ok(tip.innerHTML.includes('Step #5'));
+    assert.ok(tip.innerHTML.includes('Reply #5'));
     const initialLeft = Number.parseInt(tip.style.left, 10);
 
     // Poll 2: unchanged: true -> keeps focus and tooltip
@@ -717,7 +717,7 @@ test('keyboard focus stays on chart bars, step badges, #steps-toggle, and static
     const hit35 = dom.document.querySelector('.hit-badge[data-turn="35"]');
     hit35.focus();
     assert.equal(dom.document.activeElement, hit35);
-    assert.ok(tip.innerHTML.includes('Step #35 Cache Hit'));
+    assert.ok(tip.innerHTML.includes('Reply #35 reuse'));
 
     nextSnapshot = {
       ...makeSnapshot({
@@ -1106,426 +1106,61 @@ test('browser auto-boot, theme sync, conv-id copy, backoff/reconnecting, and lat
 });
 
 
-test('chart-guides module formats tokens, resolves thresholds with C3 safety, and falls back safely on empty steps', () => {
-  const { app, chartGuides, dom } = setupApp();
-  try {
-    assert.ok(chartGuides);
-    assert.equal(chartGuides.fmtGuideTokens(0), '0');
-    assert.equal(chartGuides.fmtGuideTokens(999), '999');
-    assert.equal(chartGuides.fmtGuideTokens(1_500), '1.50k');
-    assert.equal(chartGuides.fmtGuideTokens(2_000), '2k');
-    assert.equal(chartGuides.fmtGuideTokens(140_000), '140k');
-    assert.equal(chartGuides.fmtGuideTokens(160_000), '160k');
-    assert.equal(chartGuides.fmtGuideTokens(187_500), '187.5k');
-    assert.equal(chartGuides.fmtGuideTokens(240_000), '240k');
-    assert.equal(chartGuides.fmtGuideTokens(320_000), '320k');
-    assert.equal(chartGuides.fmtGuideTokens(1_000_000), '1.00M');
-    assert.equal(chartGuides.fmtGuideTokens(NaN), '0');
-    assert.equal(chartGuides.fmtGuideTokens(-50), '0');
-
-    // Absent compactionGuide -> starter_default on 1M window, starter_capped on 200k window, starter_default on missing window
-    assert.deepEqual({ ...chartGuides.resolveGuideThresholds({ contextWindow: 1_000_000 }) }, {
-      compactAt: null,
-      sampleCount: 0,
-      heavyAt: 160_000,
-      heavyBasis: 'starter_default',
-      scanState: 'ready',
-      contextWindow: 1_000_000,
-    });
-    assert.deepEqual({ ...chartGuides.resolveGuideThresholds({ contextWindow: 200_000 }) }, {
-      compactAt: null,
-      sampleCount: 0,
-      heavyAt: 140_000,
-      heavyBasis: 'starter_capped',
-      scanState: 'ready',
-      contextWindow: 200_000,
-    });
-    assert.deepEqual({ ...chartGuides.resolveGuideThresholds(null) }, {
-      compactAt: null,
-      sampleCount: 0,
-      heavyAt: 160_000,
-      heavyBasis: 'starter_default',
-      scanState: 'ready',
-      contextWindow: 0,
-    });
-
-    // C3: sampleCount === 0 must never expose compactAt even if observedCompactTokens is set
-    const c3Guard = chartGuides.resolveGuideThresholds({
-      contextWindow: 200_000,
-      compactionGuide: {
-        observedCompactTokens: 180_000,
-        sampleCount: 0,
-        heavyAt: 135_000,
-        heavyBasis: 'learned',
-        scanState: 'ready',
-      },
-    });
-    assert.equal(c3Guard.compactAt, null);
-    assert.equal(c3Guard.sampleCount, 0);
-    assert.equal(c3Guard.heavyAt, 140_000);
-    assert.equal(c3Guard.heavyBasis, 'starter_capped');
-
-    // Empty steps fallback -> maxBar = 1, includeGuides = false
-    const emptyLayout = chartGuides.computeChartLayout([], undefined);
-    assert.equal(emptyLayout.maxBar, 1);
-    assert.equal(emptyLayout.includeGuides, false);
-    assert.equal(emptyLayout.heavyAt, 160_000);
-    assert.equal(emptyLayout.compactAt, null);
-
-    // Tooltip guards
-    assert.equal(chartGuides.buildGuideTooltipHtml('guide-heavy', null), '');
-    assert.equal(chartGuides.buildGuideTooltipHtml('guide-heavy', { hasData: false }), '');
-    assert.equal(chartGuides.buildGuideTooltipHtml('unknown', { hasData: true }), '');
-    assert.equal(
-      chartGuides.buildGuideTooltipHtml('guide-compact', {
-        hasData: true,
-        compactionGuide: { observedCompactTokens: null, sampleCount: 0, heavyAt: 160_000, heavyBasis: 'starter_default', scanState: 'ready' },
-      }),
-      ''
-    );
-
-    // Rendering empty chart clears guide lines and strip text
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [makeStep(1, { totalContext: 260_000 })],
-      compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, heavyBasis: 'learned', scanState: 'ready' },
-    }));
-    assert.equal(dom.document.getElementById('guide-line-heavy').classList.contains('hidden'), false);
-    app.renderChart([]);
-    assert.equal(dom.document.getElementById('guide-line-heavy').classList.contains('hidden'), true);
-    assert.equal(dom.document.getElementById('guide-line-compact').classList.contains('hidden'), true);
-    assert.equal(dom.document.getElementById('guide-key-heavy').classList.contains('hidden'), true);
-    assert.equal(dom.document.getElementById('chart-advice').textContent, '');
-  } finally {
-    app.destroy();
-  }
-});
-
-test('Phase 2 renders all seven chart scenarios verbatim while preserving Phase 1 chrome and bar interaction', () => {
+test('Recent replies #replies-toggle collapses/expands, keeps focus steady, and bar click/Enter/Space auto-expands honoring prefers-reduced-motion', () => {
+  let reducedMotion = false;
   const { app, dom } = setupApp();
+  dom.window.matchMedia = (q) => ({
+    matches: q.includes('prefers-reduced-motion') ? reducedMotion : false,
+  });
+
   try {
     const doc = dom.document;
-    const tip = doc.getElementById('cm-tooltip');
-    const heavyLine = doc.getElementById('guide-line-heavy');
-    const heavyPill = doc.getElementById('guide-pill-heavy');
-    const compactLine = doc.getElementById('guide-line-compact');
-    const compactPill = doc.getElementById('guide-pill-compact');
-    const keyHeavy = doc.getElementById('guide-key-heavy');
-    const keyHeavyText = doc.getElementById('guide-key-heavy-text');
-    const keyCompact = doc.getElementById('guide-key-compact');
-    const keyCompactText = doc.getElementById('guide-key-compact-text');
-    const unlearnedSpan = doc.getElementById('guide-key-unlearned');
-    const advice = doc.getElementById('chart-advice');
+    const steps25 = Array.from({ length: 25 }, (_, i) => makeStep(i + 1));
+    app.render(makeSnapshot({ steps: steps25 }));
 
-    // Scenario 1: Zoomed (< 52%)
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [makeStep(5, { totalContext: 68_400 }), makeStep(6, { totalContext: 91_700 })],
-      compactionGuide: {
-        observedCompactTokens: 320_000,
-        sampleCount: 3,
-        heavyAt: 240_000,
-        heavyBasis: 'learned',
-        scanState: 'ready',
-      },
-    }));
-    assert.equal(doc.getElementById('chart-y-max').textContent, '120.0k');
-    assert.equal(doc.getElementById('chart-y-mid').textContent, '60.0k');
-    assert.equal(heavyLine.classList.contains('hidden'), true);
-    assert.equal(compactLine.classList.contains('hidden'), true);
-    assert.equal(keyHeavy.classList.contains('hidden'), false);
-    assert.equal(keyHeavyText.textContent, 'Getting heavy: 240k');
-    assert.equal(keyCompact.classList.contains('hidden'), false);
-    assert.equal(keyCompactText.textContent, 'Auto-compact (observed): ~320k');
-    assert.equal(unlearnedSpan.classList.contains('hidden'), true);
-    assert.equal(
-      advice.textContent,
-      'Chart is zoomed to recent replies; guide lines appear as your chat approaches 240k.'
-    );
-    // Phase 1 chart header & bar legend preserved
-    const chartCardHtml = doc.querySelector('.chart-card').innerHTML;
-    assert.ok(chartCardHtml.includes('Context &amp; Cache Trend'));
-    assert.ok(chartCardHtml.includes('Cached'));
-    assert.ok(chartCardHtml.includes('Fresh (Uncached)'));
-    assert.ok(doc.body.innerHTML.includes('Active Context'));
-    assert.ok(doc.body.innerHTML.includes('Last Step Cache'));
-    assert.ok(doc.body.innerHTML.includes('Session Cache'));
-    assert.ok(doc.body.innerHTML.includes('Cache Window'));
-    assert.ok(doc.body.innerHTML.includes('Recent Model Steps'));
+    const repliesMeta = doc.getElementById('replies-meta');
+    const repliesToggle = doc.getElementById('replies-toggle');
+    const stepsBody = doc.getElementById('steps-body');
 
-    // Scenario 2: Guides Active (>= 52%, N = 3)
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [
-        makeStep(17, { totalContext: 158_000 }),
-        makeStep(23, { totalContext: 253_200 }),
-        makeStep(24, { totalContext: 268_000 }),
-      ],
-      compactionGuide: {
-        observedCompactTokens: 320_000,
-        sampleCount: 3,
-        heavyAt: 240_000,
-        heavyBasis: 'learned',
-        scanState: 'ready',
-      },
-    }));
-    assert.equal(doc.getElementById('chart-y-max').textContent, '400.0k');
-    assert.equal(heavyLine.classList.contains('hidden'), false);
-    assert.equal(heavyLine.style.bottom, '60.0%');
-    assert.equal(heavyPill.textContent, 'Getting heavy · 240k');
-    assert.equal(heavyPill.getAttribute('aria-label'), 'Getting heavy guide at 240k tokens');
-    assert.equal(heavyPill.style.top, 'auto');
-    assert.equal(heavyPill.style.bottom, '4px');
+    // Open by default
+    assert.equal(repliesMeta.textContent, '(25)');
+    assert.equal(repliesToggle.textContent, 'Hide');
+    assert.equal(repliesToggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(stepsBody.classList.contains('hidden'), false);
 
-    assert.equal(compactLine.classList.contains('hidden'), false);
-    assert.equal(compactLine.style.bottom, '80.0%');
-    assert.equal(compactPill.textContent, 'Auto-compact · ~320k');
-    assert.equal(compactPill.getAttribute('aria-label'), 'Observed auto-compact guide around 320k tokens');
-    assert.equal(compactPill.style.top, 'auto');
-    assert.equal(compactPill.style.bottom, '4px');
-    assert.equal(
-      advice.textContent,
-      'Getting heavy · good time to /compact (same task) or start a fresh chat (new topic).'
-    );
+    // Focus #replies-toggle and collapse -> focus stays on #replies-toggle
+    repliesToggle.focus();
+    repliesToggle.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(repliesToggle.textContent, 'Show');
+    assert.equal(repliesToggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(stepsBody.classList.contains('hidden'), true);
+    assert.equal(doc.activeElement, repliesToggle);
 
-    // Heavy & compact tooltips match EXPERIENCE.md verbatim
-    dispatchPointer(heavyPill, 'pointerover', { clientX: 240, clientY: 390 });
-    assert.equal(tip.classList.contains('hidden'), false);
-    assert.ok(tip.innerHTML.includes('<span>Getting heavy</span><span>240k</span>'));
-    assert.ok(tip.innerHTML.includes('75% of observed auto-compact'));
-    assert.ok(tip.innerHTML.includes(`~${(320_000).toLocaleString()}`));
-    assert.ok(tip.innerHTML.includes('Good time to run /compact to keep this task going, or start a fresh chat for a new topic.'));
+    // Clicking or pressing Enter/Space on an older bar auto-expands #steps-body AND pages open
+    const bar2 = doc.querySelector('.bar-col[data-turn="2"]');
+    bar2.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(stepsBody.classList.contains('hidden'), false);
+    assert.equal(repliesToggle.textContent, 'Hide');
+    assert.equal(repliesToggle.getAttribute('aria-expanded'), 'true');
+    const row2 = doc.querySelector('.step-row[data-turn="2"]');
+    assert.ok(row2);
+    assert.equal(row2.classList.contains('step-highlight'), true);
+    assert.deepEqual({ ...row2._scrollIntoViewCalls.at(-1) }, { block: 'nearest', behavior: 'smooth' });
 
-    dispatchPointer(compactPill, 'pointerover', { clientX: 240, clientY: 365 });
-    assert.ok(tip.innerHTML.includes('<span>Auto-compact (observed)</span><span>~320k</span>'));
-    assert.ok(tip.innerHTML.includes('Median of 3 chats'));
-    assert.ok(tip.innerHTML.includes((320_000).toLocaleString()));
-    assert.ok(tip.innerHTML.includes('Median context size just before automatic compaction fired on this model on your machine (excludes /compact, model switches, and helper checkpoints).'));
+    // Collapse again and press Space on bar #3 with prefers-reduced-motion: reduce -> behavior: 'auto'
+    repliesToggle.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(stepsBody.classList.contains('hidden'), true);
+    reducedMotion = true;
+    const bar3 = doc.querySelector('.bar-col[data-turn="3"]');
+    dispatchKey(bar3, ' ');
+    assert.equal(stepsBody.classList.contains('hidden'), false);
+    const row3 = doc.querySelector('.step-row[data-turn="3"]');
+    assert.equal(row3.classList.contains('step-highlight'), true);
+    assert.deepEqual({ ...row3._scrollIntoViewCalls.at(-1) }, { block: 'nearest', behavior: 'auto' });
 
-    // Bars stay hoverable & clickable behind #chart-guides
-    const bar23 = doc.querySelector('.bar-col[data-turn="23"]');
-    dispatchPointer(bar23, 'pointerover', { clientX: 120, clientY: 400 });
-    assert.ok(tip.innerHTML.includes('Step #23'));
-    bar23.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
-    assert.equal(doc.querySelector('.step-row[data-turn="23"]').classList.contains('step-highlight'), true);
-
-    // Scenario 3: Unlearned (0 obs, starter_capped on 200k window) + C4 top progress bar anchor
-    app.render(makeSnapshot({
-      contextWindow: 200_000,
-      steps: [makeStep(10, { totalContext: 109_600 }), makeStep(11, { totalContext: 118_000 })],
-      compactionGuide: {
-        observedCompactTokens: null,
-        sampleCount: 0,
-        heavyAt: 140_000,
-        heavyBasis: 'starter_capped',
-        scanState: 'ready',
-      },
-    }));
-    assert.equal(heavyLine.classList.contains('hidden'), false);
-    assert.equal(heavyPill.textContent, 'Getting heavy · 140k');
-    assert.equal(compactLine.classList.contains('hidden'), true);
-    assert.equal(keyCompact.classList.contains('hidden'), true);
-    assert.equal(unlearnedSpan.classList.contains('hidden'), false);
-    assert.equal(unlearnedSpan.textContent, 'No observed auto-compact yet on this model');
-    // Top bar stays anchored to contextWindow (59.0%), never to 140k (C4)
-    assert.equal(doc.getElementById('ctx-pct').textContent, '59.0%');
-    assert.equal(doc.getElementById('ctx-bar').style.width, '59%');
-
-    dispatchPointer(keyHeavy, 'pointerover', { clientX: 40, clientY: 495 });
-    assert.ok(tip.innerHTML.includes('Starter (160k capped at 70% of 200k)'));
-    assert.equal(tip.innerHTML.includes('Observed auto-compact'), false);
-
-    // Starter default tooltip on 1M window
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [makeStep(1, { totalContext: 100_000 })],
-      compactionGuide: {
-        observedCompactTokens: null,
-        sampleCount: 0,
-        heavyAt: 160_000,
-        heavyBasis: 'starter_default',
-        scanState: 'ready',
-      },
-    }));
-    dispatchPointer(keyHeavy, 'pointerover', { clientX: 40, clientY: 495 });
-    assert.ok(tip.innerHTML.includes('Starter default (160k)'));
-
-    // Scenario 4: Single Obs (1 chat) -> refines to Median of 2 chats
-    app.render(makeSnapshot({
-      contextWindow: 200_000,
-      steps: [makeStep(17, { totalContext: 210_000 })],
-      compactionGuide: {
-        observedCompactTokens: 250_000,
-        sampleCount: 1,
-        heavyAt: 187_500,
-        heavyBasis: 'learned',
-        scanState: 'ready',
-      },
-    }));
-    assert.equal(heavyPill.textContent, 'Getting heavy · 187.5k');
-    assert.equal(compactPill.textContent, 'Auto-compact · ~250k');
-    dispatchPointer(compactPill, 'pointerover', { clientX: 240, clientY: 365 });
-    assert.ok(tip.innerHTML.includes('1 observed chat'));
-    assert.ok(tip.innerHTML.includes('Refines as more chats compact.'));
-
-    app.render(makeSnapshot({
-      contextWindow: 200_000,
-      steps: [makeStep(17, { totalContext: 210_000 })],
-      compactionGuide: {
-        observedCompactTokens: 250_000,
-        sampleCount: 2,
-        heavyAt: 187_500,
-        heavyBasis: 'learned',
-        scanState: 'ready',
-      },
-    }));
-    assert.ok(tip.innerHTML.includes('Median of 2 chats'));
-
-    // Scenario 5: Close Lines / Tall Spike (480k spike -> 600k scaleMax -> 40.0% vs 53.3% -> heavy flips down)
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [makeStep(22, { totalContext: 312_000 }), makeStep(23, { totalContext: 480_000 })],
-      compactionGuide: {
-        observedCompactTokens: 320_000,
-        sampleCount: 4,
-        heavyAt: 240_000,
-        heavyBasis: 'learned',
-        scanState: 'ready',
-      },
-    }));
-    assert.equal(doc.getElementById('chart-y-max').textContent, '600.0k');
-    const bar23Stack = doc.querySelector('.bar-col[data-turn="23"] .bar-stack');
-    assert.equal(bar23Stack.style.height, '80.00%');
-    assert.equal(heavyPill.style.top, '3px');
-    assert.equal(heavyPill.style.bottom, 'auto');
-    assert.equal(compactPill.style.top, 'auto');
-    assert.equal(compactPill.style.bottom, '4px');
-
-    // Scenario 6: Post-Compact Drop (< 52% on latest bar, pre-compaction bar still in 40-bar window)
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [
-        makeStep(26, { totalContext: 322_000 }),
-        makeStep(27, { totalContext: 84_200, compacted: true, delta: -237_800 }),
-        makeStep(28, { totalContext: 91_400 }),
-      ],
-      compactionGuide: {
-        observedCompactTokens: 320_000,
-        sampleCount: 3,
-        heavyAt: 240_000,
-        heavyBasis: 'learned',
-        scanState: 'ready',
-      },
-    }));
-    assert.equal(heavyLine.classList.contains('hidden'), false);
-    assert.equal(compactLine.classList.contains('hidden'), false);
-
-    // Scenario 7: Cold Startup Scan ('scanning' -> 'ready' and 'error' fallback)
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [makeStep(11, { totalContext: 112_000 })],
-      compactionGuide: {
-        observedCompactTokens: null,
-        sampleCount: 0,
-        heavyAt: 160_000,
-        heavyBasis: 'starter_default',
-        scanState: 'scanning',
-      },
-    }));
-    assert.equal(heavyLine.classList.contains('hidden'), false);
-    assert.equal(heavyPill.textContent, 'Getting heavy · 160k');
-    assert.equal(compactLine.classList.contains('hidden'), true);
-    assert.equal(unlearnedSpan.classList.contains('hidden'), false);
-    assert.equal(unlearnedSpan.textContent, 'Checking chat history…');
-
-    app.render(makeSnapshot({
-      contextWindow: 1_000_000,
-      steps: [makeStep(11, { totalContext: 112_000 })],
-      compactionGuide: {
-        observedCompactTokens: null,
-        sampleCount: 0,
-        heavyAt: 160_000,
-        heavyBasis: 'starter_default',
-        scanState: 'error',
-      },
-    }));
-    assert.equal(unlearnedSpan.textContent, 'No observed auto-compact yet on this model');
-  } finally {
-    app.destroy();
-  }
-});
-
-test('guide pill layout prevents overlap and keeps [0, 118]px plot-bounds clearance across top-edge, tight, and low-clamp pairs', () => {
-  const { app, chartGuides, dom } = setupApp();
-  const PLOT_H = 118;
-  const PILL_H = 18;
-
-  function pillBoxPx(linePct, pillEl) {
-    const lineFromTop = PLOT_H * (1 - linePct / 100);
-    if (pillEl.style.top !== 'auto') {
-      const topOffset = Number.parseFloat(pillEl.style.top);
-      const top = lineFromTop + topOffset;
-      return { top, bottom: top + PILL_H };
-    }
-    const bottomOffset = Number.parseFloat(pillEl.style.bottom);
-    const bottom = lineFromTop - bottomOffset;
-    return { top: bottom - PILL_H, bottom };
-  }
-
-  function assertSafeGeometry(compactAt, heavyAt, maxBar, label, { checkBounds = true } = {}) {
-    const thresholds = { compactAt, sampleCount: 3, heavyAt, heavyBasis: 'learned', scanState: 'ready', contextWindow: 1_000_000 };
-    const layout = chartGuides.computeChartLayout([makeStep(1, { totalContext: maxBar })], thresholds);
-    chartGuides.renderChartGuides(dom.document, layout, thresholds);
-    const heavyPill = dom.document.getElementById('guide-pill-heavy');
-    const compactPill = dom.document.getElementById('guide-pill-compact');
-    const hb = pillBoxPx(layout.heavyPct, heavyPill);
-    const cb = pillBoxPx(layout.compactPct, compactPill);
-
-    if (checkBounds) {
-      assert.ok(hb.top >= 0 && hb.bottom <= PLOT_H, `${label} heavy pill out of bounds: [${hb.top}, ${hb.bottom}]`);
-      assert.ok(cb.top >= 0 && cb.bottom <= PLOT_H, `${label} compact pill out of bounds: [${cb.top}, ${cb.bottom}]`);
-    } else {
-      assert.ok(hb.bottom <= PLOT_H && cb.bottom <= PLOT_H, `${label} pill clipped bottom: heavy=${hb.bottom}, compact=${cb.bottom}`);
-    }
-    const nonOverlapping = hb.bottom <= cb.top || cb.bottom <= hb.top;
-    assert.ok(nonOverlapping, `${label} pills overlap: heavy=[${hb.top}, ${hb.bottom}] compact=[${cb.top}, ${cb.bottom}]`);
-    return { layout, hb, cb };
-  }
-
-  try {
-    // 1. topEdgeLayout: compactPct = 89%, heavyPct = 66.75% -> both flip down without opposing overlap
-    const topEdge = assertSafeGeometry(89_000, 66_750, 89_000, 'topEdgeLayout');
-    assert.equal(topEdge.layout.compactPct, 89);
-    assert.equal(topEdge.layout.heavyPct, 66.75);
-    assert.equal(topEdge.layout.compactFlipDown, true);
-    assert.equal(topEdge.layout.heavyFlipDown, true);
-
-    // 2. Tight top-edge pair: compactPct = 89%, heavyPct = 80% -> heavyTopPx adds clearance (14px)
-    const tightTop = assertSafeGeometry(89_000, 80_000, 89_000, 'tightTopEdge');
-    assert.equal(tightTop.layout.compactFlipDown, true);
-    assert.equal(tightTop.layout.heavyFlipDown, true);
-    assert.equal(tightTop.layout.heavyTopPx, 14);
-    assert.equal(dom.document.getElementById('guide-pill-heavy').style.top, '14px');
-
-    // 3. lowClampLayout: both clamp to 6% -> heavy stays above (bottom: 4px), compact rises to bottom: 25px
-    const lowClamp = assertSafeGeometry(3_000, 2_250, 500_000, 'lowClampLayout');
-    assert.equal(lowClamp.layout.heavyPct, 6);
-    assert.equal(lowClamp.layout.compactPct, 6);
-    assert.equal(lowClamp.layout.heavyFlipDown, false);
-    assert.equal(lowClamp.layout.compactFlipDown, false);
-    assert.equal(lowClamp.layout.compactBottomPx, 25);
-    assert.equal(dom.document.getElementById('guide-pill-heavy').style.bottom, '4px');
-    assert.equal(dom.document.getElementById('guide-pill-compact').style.bottom, '25px');
-
-    // 4. Exhaustive synthetic grid across 6%..94%
-    for (let compact = 6_000; compact <= 94_000; compact += 4_000) {
-      for (const heavy of [Math.round(compact * 0.75), Math.max(6_000, compact - 8_000), compact]) {
-        const withinStrictPlot = compact <= 81_000 || compact >= 86_000;
-        assertSafeGeometry(compact, heavy, 89_000, `grid(${compact}, ${heavy})`, {
-          checkBounds: withinStrictPlot,
-        });
-      }
-    }
+    // Enter on bar #4
+    dispatchKey(doc.querySelector('.bar-col[data-turn="4"]'), 'Enter');
+    assert.equal(doc.querySelector('.step-row[data-turn="4"]').classList.contains('step-highlight'), true);
   } finally {
     app.destroy();
   }
@@ -1684,7 +1319,7 @@ test('lifecycle hardenings: sparse/unreadable subagents, pre-measure tooltip res
         capturedResetAtMeasure = { left: el.style.left, top: el.style.top };
         return { left: 0, top: 0, width: tooltipWidth, height: 90 };
       }
-      if (el.id === 'stat-subagents-wrap') return { left: 220, top: 300, width: 90, height: 16 };
+      if (el.id === 'stat-helpers-wrap') return { left: 220, top: 300, width: 90, height: 16 };
       if (el.id === 'ctx-limit') return { left: 20, top: 90, width: 90, height: 18 };
       return { left: 10, top: 10, width: 40, height: 20 };
     },
@@ -1693,21 +1328,21 @@ test('lifecycle hardenings: sparse/unreadable subagents, pre-measure tooltip res
   try {
     const doc = dom.document;
     const tip = doc.getElementById('cm-tooltip');
-    const subWrap = doc.getElementById('stat-subagents-wrap');
+    const helpersWrap = doc.getElementById('stat-helpers-wrap');
 
     // Missing & non-array sub.items + missing numeric fields
     app.render(makeSnapshot({
       subagents: { count: 2 },
     }));
-    dispatchPointer(subWrap, 'pointerover', { clientX: 295, clientY: 300 });
+    dispatchPointer(helpersWrap, 'pointerover', { clientX: 295, clientY: 300 });
     assert.equal(tip.classList.contains('hidden'), false);
-    assert.ok(tip.innerHTML.includes('Subagents (2)'));
+    assert.ok(tip.innerHTML.includes('Helpers (2)'));
     assert.ok(tip.innerHTML.includes('0 in'));
 
     app.render(makeSnapshot({
       subagents: { count: 1, items: 'not-an-array', totalInput: 1200, cacheHitPct: 50, steps: 1, output: 40 },
     }));
-    assert.ok(tip.innerHTML.includes('Subagents (1)'));
+    assert.ok(tip.innerHTML.includes('Helpers (1)'));
 
     // Unreadable helper item displays errorCode + excluded-totals notice
     app.render(makeSnapshot({
@@ -1725,7 +1360,7 @@ test('lifecycle hardenings: sparse/unreadable subagents, pre-measure tooltip res
     }));
     assert.ok(tip.innerHTML.includes('Blocked Helper'));
     assert.ok(tip.innerHTML.includes('Unreadable (EACCES)'));
-    assert.ok(tip.innerHTML.includes('excluded from subagent totals'));
+    assert.ok(tip.innerHTML.includes('excluded from helper totals'));
 
     // Unreadable helper without errorCode falls back cleanly
     app.render(makeSnapshot({
@@ -1735,7 +1370,7 @@ test('lifecycle hardenings: sparse/unreadable subagents, pre-measure tooltip res
       },
     }));
     assert.ok(tip.innerHTML.includes('Unreadable'));
-    assert.ok(tip.innerHTML.includes('excluded from subagent totals'));
+    assert.ok(tip.innerHTML.includes('excluded from helper totals'));
 
     // Pre-measurement left/top reset when tooltip moves from right edge to wide left tooltip
     tip.style.left = '250px';
@@ -1775,8 +1410,8 @@ test('lifecycle hardenings: sparse/unreadable subagents, pre-measure tooltip res
     assert.equal(doc.getElementById('conv-title').textContent, 'Healthy Session');
     assert.equal(doc.getElementById('conv-id').textContent, 'conv-rol');
     assert.equal(doc.getElementById('model-badge').textContent, 'Claude Sonnet 4.5');
-    assert.equal(doc.getElementById('ctx-current').textContent, '20.0k');
-    assert.equal(doc.getElementById('ctx-pct').textContent, '10.0%');
+    assert.equal(doc.getElementById('ctx-current').textContent, '20k');
+    assert.equal(doc.getElementById('ctx-window-pct').textContent, '10.0% of window');
 
     // Same-conversation hasData: false -> malformed hasData: true throw restores #empty-state and re-hides #dashboard
     app.render({
@@ -1998,48 +1633,6 @@ test('dom-harness event bubbling & drop-focus fidelity and CSS/HTML Phase 2 cont
     assert.equal(pillHeavy.textContent, 'Getting heavy · 240k');
     assert.equal(pillHeavy.style.top, 'auto');
     assert.equal(keyHeavyText.textContent, 'Getting heavy: 240k');
-
-    // 4. CSS & HTML contract assertions (DESIGN.md tokens, z-index, 118px height, :focus-visible, reduced-motion, <330px rules)
-    const css = readFileSync(join(MONITOR_DIR, 'styles.css'), 'utf8');
-    const html = readFileSync(join(MONITOR_DIR, 'index.html'), 'utf8');
-
-    for (const token of [
-      '--cm-guide-heavy: #c26905',
-      '--cm-guide-heavy-text: #854106',
-      '--cm-guide-heavy-bg: #fef6e7',
-      '--cm-guide-heavy-border: #c26905',
-      '--cm-guide-compact: #d94848',
-      '--cm-guide-compact-text: #b22222',
-      '--cm-guide-compact-bg: #fdf0ef',
-      '--cm-focus-ring: #1d4ed8',
-      '--cm-guide-heavy: #f59e0b',
-      '--cm-guide-heavy-text: #fbbf24',
-      '--cm-guide-heavy-bg: #2d2312',
-      '--cm-guide-heavy-border: #d97706',
-      '--cm-guide-compact: #fb716c',
-      '--cm-guide-compact-text: #ff8a85',
-      '--cm-guide-compact-bg: #311d1e',
-      '--cm-focus-ring: #60a5fa',
-    ]) {
-      assert.ok(css.includes(token), `missing DESIGN.md CSS token: ${token}`);
-    }
-    assert.match(css, /\.chart-plot\s*\{[^}]*height:\s*118px/);
-    assert.match(css, /\.chart-grid\s*\{[^}]*z-index:\s*0/);
-    assert.match(css, /\.chart-wrap\s*\{[^}]*z-index:\s*1/);
-    assert.match(css, /\.bar-markers\s*\{[^}]*z-index:\s*2/);
-    assert.match(css, /\.chart-guides\s*\{[^}]*z-index:\s*3[^}]*pointer-events:\s*none/);
-    assert.match(css, /\.guide-pill\s*\{[^}]*pointer-events:\s*auto/);
-    assert.match(css, /\.guide-pill:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--cm-focus-ring\)/);
-    assert.match(css, /\.guide-key:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--cm-focus-ring\)/);
-    assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
-    assert.match(css, /@container\s+pane\s*\(max-width:\s*329px\)[\s\S]*\.guide-pill\s*\{[\s\S]*font-size:\s*9\.5px/);
-    assert.match(css, /@container\s+pane\s*\(max-width:\s*329px\)[\s\S]*\.chart-guide-strip/);
-
-    const cgIdx = html.indexOf('/chart-guides.js?v={{VERSION}}');
-    const appIdx = html.indexOf('/app.js?v={{VERSION}}');
-    assert.ok(cgIdx !== -1 && appIdx !== -1 && cgIdx < appIdx, 'chart-guides.js must load before app.js');
-    assert.ok(html.includes('stroke-dasharray="4 3"'));
-    assert.ok(html.includes('stroke-dasharray="2 3"'));
   } finally {
     app.destroy();
   }

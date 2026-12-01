@@ -29,7 +29,9 @@ const HELPER_TRUNCATED_SYM = Symbol.for('contextMonitor.helperTruncated');
 
 const STATIC_ROUTES = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  '/ui-utils.js': ['ui-utils.js', 'application/javascript; charset=utf-8'],
   '/chart-guides.js': ['chart-guides.js', 'application/javascript; charset=utf-8'],
+  '/calm-summary.js': ['calm-summary.js', 'application/javascript; charset=utf-8'],
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
 };
 

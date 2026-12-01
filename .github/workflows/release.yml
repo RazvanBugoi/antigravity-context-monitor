@@ -71,6 +71,7 @@ jobs:
           cp plugin.json README.md LICENSE "$PKG/"
           cp -R assets "$PKG/assets"
           cp sidecars/monitor/app.js \
+             sidecars/monitor/calm-summary.js \
              sidecars/monitor/chart-guides.js \
              sidecars/monitor/compaction-learner.mjs \
              sidecars/monitor/index.html \
@@ -80,6 +81,7 @@ jobs:
              sidecars/monitor/service.mjs \
              sidecars/monitor/sidecar.json \
              sidecars/monitor/styles.css \
+             sidecars/monitor/ui-utils.js \
              "$PKG/sidecars/monitor/"
           (cd "$STAGE" && zip -r "$GITHUB_WORKSPACE/context-monitor.zip" context-monitor)
           sha256sum context-monitor.zip > context-monitor.zip.sha256
