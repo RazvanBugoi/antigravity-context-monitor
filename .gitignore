@@ -1,2 +1,8 @@
 .DS_Store
 *.zip
+
+# BMad installation & output
+_bmad/
+_bmad-output/
+.agents/
+skills-lock.json
