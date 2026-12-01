@@ -1,0 +1,592 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  computeCompactionGuide,
+  computeMedian,
+  createCompactionLearner,
+  isBrowserCheckpointRecord,
+  isGenuineAutoCompaction,
+  isManualCompactInput,
+  scanTranscriptForCompactions,
+} from '../compaction-learner.mjs';
+
+const CAN_TEST_CHMOD = process.platform !== 'win32' && process.getuid?.() !== 0;
+
+function makeTempDir() {
+  return mkdtempSync(join(tmpdir(), 'cm-learner-test-'));
+}
+
+function writeTranscript(appData, convId, records, mtimeMs = null) {
+  const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const filePath = join(logsDir, 'transcript.jsonl');
+  writeFileSync(filePath, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+  if (mtimeMs !== null) {
+    const t = new Date(mtimeMs);
+    utimesSync(filePath, t, t);
+  }
+  return filePath;
+}
+
+test('computeMedian and computeCompactionGuide handle odd/even medians, starter caps, and freezing', () => {
+  assert.equal(computeMedian([]), null);
+  assert.equal(computeMedian(['invalid']), null);
+  assert.equal(computeMedian([250_000]), 250_000);
+  assert.equal(computeMedian([345_000, 310_000, 320_000]), 320_000);
+  assert.equal(computeMedian([300_000, 320_001]), 310_001);
+
+  const capped200k = computeCompactionGuide({
+    observedCompactTokens: null,
+    sampleCount: 0,
+    contextWindow: 200_000,
+    scanState: 'scanning',
+  });
+  assert.equal(Object.isFrozen(capped200k), true);
+  assert.deepEqual(capped200k, {
+    observedCompactTokens: null,
+    sampleCount: 0,
+    heavyAt: 140_000,
+    heavyBasis: 'starter_capped',
+    scanState: 'scanning',
+  });
+
+  const starter1M = computeCompactionGuide({
+    observedCompactTokens: null,
+    sampleCount: 0,
+    contextWindow: 1_000_000,
+    scanState: 'ready',
+  });
+  assert.deepEqual(starter1M, {
+    observedCompactTokens: null,
+    sampleCount: 0,
+    heavyAt: 160_000,
+    heavyBasis: 'starter_default',
+    scanState: 'ready',
+  });
+
+  const missingWin = computeCompactionGuide({
+    observedCompactTokens: null,
+    sampleCount: 0,
+    contextWindow: 0,
+    scanState: 'error',
+  });
+  assert.deepEqual(missingWin, {
+    observedCompactTokens: null,
+    sampleCount: 0,
+    heavyAt: 160_000,
+    heavyBasis: 'starter_default',
+    scanState: 'error',
+  });
+
+  const learned = computeCompactionGuide({
+    observedCompactTokens: 320_000,
+    sampleCount: 3,
+    contextWindow: 1_000_000,
+    scanState: 'ready',
+  });
+  assert.equal(Object.isFrozen(learned), true);
+  assert.deepEqual(learned, {
+    observedCompactTokens: 320_000,
+    sampleCount: 3,
+    heavyAt: 240_000,
+    heavyBasis: 'learned',
+    scanState: 'ready',
+  });
+});
+
+test('isManualCompactInput, isBrowserCheckpointRecord, and isGenuineAutoCompaction classify records strictly', () => {
+  assert.equal(isManualCompactInput({ type: 'USER_INPUT', content: '/compact' }), true);
+  assert.equal(
+    isManualCompactInput({ type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>' }),
+    true
+  );
+  assert.equal(
+    isManualCompactInput({ type: 'USER_INPUT', content: '<USER_REQUEST>/compact</USER_REQUEST>' }),
+    true
+  );
+  assert.equal(
+    isManualCompactInput({ type: 'USER_INPUT', content: '/compact keep focus on tests' }),
+    true
+  );
+  assert.equal(
+    isManualCompactInput({
+      type: 'USER_INPUT',
+      content: '/compact is a [Slash Command] for summarizing context.',
+    }),
+    true
+  );
+  assert.equal(isManualCompactInput({ type: 'USER_INPUT', command: '/compact' }), true);
+  assert.equal(isManualCompactInput({ type: 'USER_INPUT', slash_command: '/compact' }), true);
+
+  assert.equal(
+    isManualCompactInput({ type: 'USER_INPUT', content: 'Please explain /compact behavior' }),
+    false
+  );
+  assert.equal(isManualCompactInput({ type: 'USER_INPUT', content: '/compaction details' }), false);
+  assert.equal(isManualCompactInput({ type: 'PLANNER_RESPONSE', content: '/compact' }), false);
+
+  assert.equal(
+    isBrowserCheckpointRecord({ type: 'CHECKPOINT', content: '# Browser Session Checkpoint\nState' }),
+    true
+  );
+  assert.equal(
+    isBrowserCheckpointRecord({ type: 'CHECKPOINT', content: '# Resuming from a compaction' }),
+    false
+  );
+  assert.equal(
+    isBrowserCheckpointRecord({ type: 'PLANNER_RESPONSE', content: 'Browser Session Checkpoint' }),
+    false
+  );
+
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 220_000,
+      postTokens: 60_000,
+      prevModel: 'Claude-Sonnet-4-5 ',
+      model: ' claude-sonnet-4-5',
+      modelSwitched: false,
+      manualCompact: false,
+      browserCheckpoint: false,
+    }),
+    true
+  );
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 14_000,
+      postTokens: 4_000,
+      prevModel: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-4-5',
+    }),
+    false
+  );
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 200_000,
+      postTokens: 0,
+      prevModel: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-4-5',
+    }),
+    false
+  );
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 200_000,
+      postTokens: 150_000,
+      prevModel: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-4-5',
+    }),
+    false
+  );
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 200_000,
+      postTokens: 40_000,
+      prevModel: 'claude-sonnet-4-5',
+      model: 'gemini-4-neon-high',
+      modelSwitched: true,
+    }),
+    false
+  );
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 200_000,
+      postTokens: 40_000,
+      prevModel: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-4-5',
+      manualCompact: true,
+    }),
+    false
+  );
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 200_000,
+      postTokens: 40_000,
+      prevModel: 'claude-sonnet-4-5',
+      model: 'claude-sonnet-4-5',
+      browserCheckpoint: true,
+    }),
+    false
+  );
+});
+
+test('scanTranscriptForCompactions chunks UTF-8 cleanly and filters /compact, switches, and browser checkpoints', async () => {
+  const dir = makeTempDir();
+  try {
+    const normalPath = join(dir, 'normal.jsonl');
+    const lines = [
+      JSON.stringify({ type: 'USER_INPUT', content: '🚀'.repeat(40) + ' start' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 100_000,
+        cache_read_tokens: 220_000,
+        output_tokens: 200,
+      }),
+      // Manual /compact -> must be excluded
+      JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>' }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 50_000,
+        output_tokens: 100,
+      }),
+      // Climb again and genuine auto-compact
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 330_000,
+        output_tokens: 150,
+      }),
+      '{corrupt json line should be skipped silently',
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 5_000,
+        cache_read_tokens: 75_000,
+        output_tokens: 100,
+      }),
+      // Mid-chat model switch drop -> must be excluded
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 5_000,
+        cache_read_tokens: 15_000,
+        output_tokens: 100,
+      }),
+    ];
+    writeFileSync(normalPath, lines.join('\n') + '\n');
+
+    const res = await scanTranscriptForCompactions(normalPath, { chunkBytes: 47 });
+    assert.equal(res.isBrowserHelper, false);
+    assert.equal(res.events.length, 3);
+    assert.equal(res.genuineEvents.length, 1);
+    assert.equal(res.genuineEvents[0].preTokens, 340_000);
+    assert.equal(res.genuineEvents[0].model, 'gemini-4-neon-high');
+
+    // Transcript with Browser Session Checkpoint anywhere excludes all events in that transcript
+    const browserPath = join(dir, 'browser.jsonl');
+    writeFileSync(
+      browserPath,
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 200_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 30_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          content: '# Browser Session Checkpoint\nSnapshot',
+        }),
+      ].join('\n') + '\n'
+    );
+    const browserRes = await scanTranscriptForCompactions(browserPath);
+    assert.equal(browserRes.isBrowserHelper, true);
+    assert.deepEqual(browserRes.genuineEvents, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createCompactionLearner scans asynchronously read-only, computes per-chat medians, excludes helpers, and skips unreadable peers', async () => {
+  const dir = makeTempDir();
+  const protectedPaths = [];
+  try {
+    const appData = join(dir, 'antigravity');
+    const c1 = '10000000-0000-0000-0000-000000000001';
+    const c2 = '10000000-0000-0000-0000-000000000002';
+    const c3 = '10000000-0000-0000-0000-000000000003';
+    const helperSub = '20000000-0000-0000-0000-000000000001';
+    const helperSwarm = '20000000-0000-0000-0000-000000000002';
+    const browserChat = '30000000-0000-0000-0000-000000000001';
+    const badFileChat = '40000000-0000-0000-0000-000000000001';
+    const badDirChat = '40000000-0000-0000-0000-000000000002';
+
+    // c1: 3 genuine auto-compactions -> collapse to chat median 310_000 (not 3 separate samples!)
+    const p1 = writeTranscript(appData, c1, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 80_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 310_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 90_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 390_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 95_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    const origContent = readFileSync(p1, 'utf8');
+    const origMtime = statSync(p1).mtimeMs;
+
+    // c2: 1 genuine auto-compaction at 320_000
+    writeTranscript(appData, c2, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 320_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 70_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+
+    // c3: 1 genuine auto-compaction at 345_000 -> overall median across [310k, 320k, 345k] = 320k
+    writeTranscript(appData, c3, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 345_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 75_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+
+    // Registered helper chats must be excluded even if they compacted on a different or same model
+    writeTranscript(appData, helperSub, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 180_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 20_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    writeTranscript(appData, helperSwarm, [
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 170_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    const c1SubDir = join(appData, 'brain', c1, '.system_generated', 'subagents');
+    mkdirSync(c1SubDir, { recursive: true });
+    writeFileSync(join(c1SubDir, `${helperSub}.json`), JSON.stringify({ role: 'Sub' }));
+    writeFileSync(
+      join(appData, 'brain', c1, '.system_generated', 'swarm.json'),
+      JSON.stringify({ workers: [{ workerConversationId: helperSwarm, name: 'Swarm' }] })
+    );
+
+    // Browser checkpoint chat -> excluded
+    writeTranscript(appData, browserChat, [
+      { type: 'CHECKPOINT', content: '# Browser Session Checkpoint' },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 165_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 25_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+
+    // Unreadable peer logs (EISDIR and chmod 000) -> skipped silently
+    mkdirSync(join(appData, 'brain', badDirChat, '.system_generated', 'logs', 'transcript.jsonl'), {
+      recursive: true,
+    });
+    if (CAN_TEST_CHMOD) {
+      const badFile = writeTranscript(appData, badFileChat, [
+        { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 180_000, cache_read_tokens: 0, output_tokens: 50 },
+        { type: 'PLANNER_RESPONSE', model: 'claude-sonnet-4-5', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 50 },
+      ]);
+      chmodSync(badFile, 0o000);
+      protectedPaths.push([badFile, 0o644]);
+    }
+
+    const learner = createCompactionLearner({ appDataDirs: [appData] });
+    // Non-blocking: synchronous initial state is 'scanning'
+    assert.equal(learner.getScanState(), 'scanning');
+    assert.deepEqual(learner.getGuide('gemini-4-neon-high', 1_000_000), {
+      observedCompactTokens: null,
+      sampleCount: 0,
+      heavyAt: 160_000,
+      heavyBasis: 'starter_default',
+      scanState: 'scanning',
+    });
+
+    await learner.whenReady();
+    assert.equal(learner.getScanState(), 'ready');
+
+    // Read-only check: file bytes & mtime untouched
+    assert.equal(readFileSync(p1, 'utf8'), origContent);
+    assert.equal(statSync(p1).mtimeMs, origMtime);
+
+    // Gemini learned from 3 non-helper chats -> median 320k, heavyAt 240k
+    assert.deepEqual(learner.getGuide('gemini-4-neon-high', 1_000_000), {
+      observedCompactTokens: 320_000,
+      sampleCount: 3,
+      heavyAt: 240_000,
+      heavyBasis: 'learned',
+      scanState: 'ready',
+    });
+
+    // Claude had only helper/browser/unreadable chats -> stays unlearned with starter_capped 140k
+    assert.deepEqual(learner.getGuide('claude-sonnet-4-5', 200_000), {
+      observedCompactTokens: null,
+      sampleCount: 0,
+      heavyAt: 140_000,
+      heavyBasis: 'starter_capped',
+      scanState: 'ready',
+    });
+
+    // Live promotion: 0 -> 1 on claude-sonnet-4-5, then idempotent re-record, then N -> N+1
+    const liveChatA = '50000000-0000-0000-0000-000000000001';
+    const liveChatB = '50000000-0000-0000-0000-000000000002';
+    const liveEventsA = [
+      {
+        prevModel: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-4-5',
+        modelSwitched: false,
+        preTokens: 168_000,
+        postTokens: 35_000,
+        manualCompact: false,
+        browserCheckpoint: false,
+      },
+    ];
+    learner.recordLiveTranscript(liveChatA, liveEventsA);
+    learner.recordLiveTranscript(liveChatA, liveEventsA); // idempotent
+    assert.deepEqual(learner.getGuide('claude-sonnet-4-5', 200_000), {
+      observedCompactTokens: 168_000,
+      sampleCount: 1,
+      heavyAt: 126_000,
+      heavyBasis: 'learned',
+      scanState: 'ready',
+    });
+
+    learner.recordLiveTranscript(liveChatB, [
+      {
+        prevModel: 'claude-sonnet-4-5',
+        model: 'claude-sonnet-4-5',
+        modelSwitched: false,
+        preTokens: 174_001,
+        postTokens: 40_000,
+        manualCompact: false,
+        browserCheckpoint: false,
+      },
+    ]);
+    assert.deepEqual(learner.getGuide('claude-sonnet-4-5', 200_000), {
+      observedCompactTokens: 171_001, // Math.round((168_000 + 174_001) / 2)
+      sampleCount: 2,
+      heavyAt: 128_251, // Math.round(171_001 * 0.75)
+      heavyBasis: 'learned',
+      scanState: 'ready',
+    });
+  } finally {
+    for (const [p, mode] of protectedPaths) {
+      try {
+        chmodSync(p, mode);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createCompactionLearner enforces maxFiles, maxFileBytes, maxTotalBytes, and maxBrainDirs caps', async () => {
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    const baseTime = Date.now() - 100_000;
+
+    // 1. maxFiles: 3 valid transcripts with distinct mtimes; maxFiles: 2 reads only the 2 newest
+    const oldest = '60000000-0000-0000-0000-000000000001';
+    const mid = '60000000-0000-0000-0000-000000000002';
+    const newest = '60000000-0000-0000-0000-000000000003';
+    writeTranscript(
+      appData,
+      oldest,
+      [
+        { type: 'PLANNER_RESPONSE', model: 'model-old-only', input_tokens: 100_000, cache_read_tokens: 0, output_tokens: 10 },
+        { type: 'PLANNER_RESPONSE', model: 'model-old-only', input_tokens: 10_000, cache_read_tokens: 0, output_tokens: 10 },
+      ],
+      baseTime + 1_000
+    );
+    writeTranscript(
+      appData,
+      mid,
+      [
+        { type: 'PLANNER_RESPONSE', model: 'model-cap', input_tokens: 200_000, cache_read_tokens: 0, output_tokens: 10 },
+        { type: 'PLANNER_RESPONSE', model: 'model-cap', input_tokens: 40_000, cache_read_tokens: 0, output_tokens: 10 },
+      ],
+      baseTime + 2_000
+    );
+    writeTranscript(
+      appData,
+      newest,
+      [
+        { type: 'PLANNER_RESPONSE', model: 'model-cap', input_tokens: 220_000, cache_read_tokens: 0, output_tokens: 10 },
+        { type: 'PLANNER_RESPONSE', model: 'model-cap', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 10 },
+      ],
+      baseTime + 3_000
+    );
+
+    const cappedFilesLearner = createCompactionLearner({
+      appDataDirs: [appData],
+      maxFiles: 2,
+    });
+    await cappedFilesLearner.whenReady();
+    assert.equal(cappedFilesLearner.getGuide('model-cap', 1_000_000).sampleCount, 2);
+    assert.equal(cappedFilesLearner.getGuide('model-old-only', 1_000_000).sampleCount, 0);
+
+    // 2. maxFileBytes skips oversized transcript even when newest
+    const oversized = '60000000-0000-0000-0000-000000000004';
+    writeTranscript(
+      appData,
+      oversized,
+      [
+        { type: 'PLANNER_RESPONSE', model: 'model-oversized', input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 10, padding: 'x'.repeat(2000) },
+        { type: 'PLANNER_RESPONSE', model: 'model-oversized', input_tokens: 50_000, cache_read_tokens: 0, output_tokens: 10 },
+      ],
+      baseTime + 4_000
+    );
+    const maxFileBytesLearner = createCompactionLearner({
+      appDataDirs: [appData],
+      maxFiles: 10,
+      maxFileBytes: 600,
+    });
+    await maxFileBytesLearner.whenReady();
+    assert.equal(maxFileBytesLearner.getGuide('model-oversized', 1_000_000).sampleCount, 0);
+    assert.equal(maxFileBytesLearner.getGuide('model-cap', 1_000_000).sampleCount, 2);
+
+    // 3. maxTotalBytes stops reading after byte budget
+    const maxTotalLearner = createCompactionLearner({
+      appDataDirs: [appData],
+      maxFiles: 10,
+      maxFileBytes: 1_000,
+      maxTotalBytes: 250,
+    });
+    await maxTotalLearner.whenReady();
+    assert.equal(maxTotalLearner.getGuide('model-cap', 1_000_000).sampleCount, 1);
+
+    // 4. maxBrainDirs caps total enumerated brain directories
+    let statCount = 0;
+    const realStat = (await import('node:fs/promises')).stat;
+    const maxBrainLearner = createCompactionLearner({
+      appDataDirs: [appData],
+      maxBrainDirs: 2,
+      fsPromises: {
+        stat: async (p) => {
+          statCount += 1;
+          return realStat(p);
+        },
+      },
+    });
+    await maxBrainLearner.whenReady();
+    assert.ok(statCount <= 2, `Expected <= 2 brain dirs statted, got ${statCount}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createCompactionLearner transitions to scanState error with starter fallback on fatal scan error', async () => {
+  const learner = createCompactionLearner({
+    appDataDirs: () => {
+      throw new Error('Fatal discovery failure');
+    },
+  });
+
+  assert.equal(learner.getScanState(), 'scanning');
+  await learner.whenReady();
+  assert.equal(learner.getScanState(), 'error');
+  assert.deepEqual(learner.getGuide('claude-sonnet-4-5', 200_000), {
+    observedCompactTokens: null,
+    sampleCount: 0,
+    heavyAt: 140_000,
+    heavyBasis: 'starter_capped',
+    scanState: 'error',
+  });
+});

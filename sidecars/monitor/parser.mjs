@@ -18,15 +18,33 @@ import {
 import { basename, join } from 'node:path';
 
 const MAX_CACHE_ENTRIES = 128;
+const MAX_HELPER_CACHE_ENTRIES = 256;
 const MAX_RECENT_STEPS = 60;
 const MAX_SUBAGENT_REFS = 256;
 const DEFAULT_MAX_HELPERS = 64;
+const DEFAULT_HELPER_DIR_MAX_FILES = 64;
+const DEFAULT_HELPER_MAX_FILE_BYTES = 256 * 1024;
 const MIN_HEAVY_PAYLOAD_BYTES = 1024;
+const COMPACTION_DROP_MIN_PREV = 15_000;
+const COMPACTION_DROP_RATIO = 0.72;
 
-const HELPER_ID_RE = /^[0-9a-f-]{8,}$/i;
+export const ID_RE = /^[0-9a-f-]{8,}$/i;
 const LEADING_TS_RE = /^(?:(?:Created At|Completed At):[^\r\n]*(?:\r?\n|$))+/i;
 const TRUNCATION_RE = /^The tool['’]?s output was truncated\b/i;
 const PREVIEW_HEADER_RE = /(?:^|\r?\n)Here is a preview[^\r\n]*:\s*(?:\r?\n|$)/i;
+const COMPACT_COMMAND_RE = /^\/compact(?:\s|$|<)/i;
+const COMPACT_SLASH_DESC_RE = /\/compact\s+is\s+a\s+\[Slash Command\]/i;
+const BROWSER_CHECKPOINT_RE = /Browser Session Checkpoint/i;
+
+const DEFAULT_FS_OPS = {
+  statSync,
+  accessSync,
+  openSync,
+  readSync,
+  closeSync,
+  readdirSync,
+  readFileSync,
+};
 
 const SUBAGENT_CREATED_PREFIX_RE = /^Created the following subagent:\s*/i;
 const MANAGE_SUBAGENTS_PREFIX_RE = /^You have \d+ active subagent\(s\):\s*/i;
@@ -233,7 +251,7 @@ function pickHelperId(obj, allowBareId = false) {
   for (const raw of candidates) {
     if (typeof raw === 'string') {
       const trimmed = raw.trim();
-      if (HELPER_ID_RE.test(trimmed)) return trimmed;
+      if (ID_RE.test(trimmed)) return trimmed;
     }
   }
   return '';
@@ -264,7 +282,7 @@ function pickHelperRole(obj) {
 
 function upsertHelperEntry(targetMap, id, role = '', maxEntries = MAX_SUBAGENT_REFS) {
   const cleanId = typeof id === 'string' ? id.trim() : '';
-  if (!cleanId || !HELPER_ID_RE.test(cleanId)) return;
+  if (!cleanId || !ID_RE.test(cleanId)) return;
   const cleanRole = typeof role === 'string' ? role.trim() : '';
   const existing = targetMap.get(cleanId);
   if (existing) {
@@ -366,6 +384,83 @@ function extractHelpersFromReturn(state, strippedBody, explicitTool, signatureTo
   }
 }
 
+function matchesCompactText(raw) {
+  if (!raw) return false;
+  if (COMPACT_SLASH_DESC_RE.test(raw)) return true;
+  const stripped = raw
+    .trim()
+    .replace(/^<USER_REQUEST>\s*/i, '')
+    .replace(/\s*<\/USER_REQUEST>\s*$/i, '')
+    .trim();
+  return COMPACT_COMMAND_RE.test(stripped);
+}
+
+/**
+ * Return true when a USER_INPUT record (or user message) invokes `/compact`.
+ * @param {object|string} obj
+ * @returns {boolean}
+ */
+export function isManualCompactInput(obj) {
+  if (typeof obj === 'string') return matchesCompactText(obj);
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.type && obj.type !== 'USER_INPUT') return false;
+  for (const field of [obj.command, obj.slash_command]) {
+    if (typeof field === 'string' && COMPACT_COMMAND_RE.test(field.trim())) {
+      return true;
+    }
+  }
+  for (const field of [obj.content, obj.text]) {
+    if (typeof field === 'string' && matchesCompactText(field)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Return true when a CHECKPOINT record marks a browser helper checkpoint.
+ * @param {object|string} obj
+ * @returns {boolean}
+ */
+export function isBrowserCheckpointRecord(obj) {
+  if (typeof obj === 'string') return BROWSER_CHECKPOINT_RE.test(obj);
+  if (!obj || typeof obj !== 'object') return false;
+  if (obj.type && obj.type !== 'CHECKPOINT') return false;
+  for (const field of [obj.content, obj.title, obj.summary, obj.message]) {
+    if (typeof field === 'string' && BROWSER_CHECKPOINT_RE.test(field)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Return true when a parsed JSONL record represents a model planner response.
+ * @param {object} obj
+ * @returns {boolean}
+ */
+export function isPlannerResponseRecord(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  const hasTokens =
+    typeof obj.input_tokens === 'number' ||
+    typeof obj.cache_read_tokens === 'number' ||
+    typeof obj.output_tokens === 'number';
+  return obj.type === 'PLANNER_RESPONSE' || (!obj.type && obj.source !== 'SYSTEM' && hasTokens);
+}
+
+/**
+ * Return true when consecutive total context sizes indicate a compaction drop.
+ * @param {number} prevTotalContext
+ * @param {number} totalContext
+ * @returns {boolean}
+ */
+export function isCompactionDrop(prevTotalContext, totalContext) {
+  return (
+    prevTotalContext > COMPACTION_DROP_MIN_PREV &&
+    totalContext < prevTotalContext * COMPACTION_DROP_RATIO
+  );
+}
+
 function createParserState() {
   return {
     steps: [],
@@ -388,6 +483,10 @@ function createParserState() {
     lastStepToolNames: [],
     lastSubagentRoles: [],
     subagentMap: new Map(),
+    pendingManualCompact: false,
+    pendingBrowserCheckpoint: false,
+    isBrowserHelper: false,
+    compactionEvents: [],
   };
 }
 
@@ -489,7 +588,18 @@ function processLine(state, line) {
     state.userTurns += 1;
     state.lastStepToolNames = [];
     state.lastSubagentRoles = [];
+    if (isManualCompactInput(obj)) {
+      state.pendingManualCompact = true;
+    }
     collectMedia(state, obj.media);
+    return;
+  }
+
+  if (obj.type === 'CHECKPOINT') {
+    if (isBrowserCheckpointRecord(obj)) {
+      state.pendingBrowserCheckpoint = true;
+      state.isBrowserHelper = true;
+    }
     return;
   }
 
@@ -518,12 +628,7 @@ function processLine(state, line) {
     return;
   }
 
-  const hasTokens =
-    typeof obj.input_tokens === 'number' ||
-    typeof obj.cache_read_tokens === 'number' ||
-    typeof obj.output_tokens === 'number';
-
-  if (obj.type === 'PLANNER_RESPONSE' || (!obj.type && obj.source !== 'SYSTEM' && hasTokens)) {
+  if (isPlannerResponseRecord(obj)) {
     const fresh = Number(obj.input_tokens) || 0;
     const cachedTok = Number(obj.cache_read_tokens) || 0;
     const outTok = Number(obj.output_tokens) || 0;
@@ -538,8 +643,21 @@ function processLine(state, line) {
 
     const cacheHitPct = totalContext > 0 ? (cachedTok / totalContext) * 100 : 0;
     const delta = state.prevTotalContext > 0 ? totalContext - state.prevTotalContext : totalContext;
-    const compacted = state.prevTotalContext > 15_000 && totalContext < state.prevTotalContext * 0.72;
-    if (compacted) state.compactions += 1;
+    const compacted = isCompactionDrop(state.prevTotalContext, totalContext);
+    if (compacted) {
+      state.compactions += 1;
+      state.compactionEvents.push({
+        stepIndex: typeof obj.step_index === 'number' ? obj.step_index : state.steps.length,
+        turnNum: state.steps.length + 1,
+        prevModel,
+        model: stepModel,
+        modelSwitched,
+        preTokens: state.prevTotalContext,
+        postTokens: totalContext,
+        manualCompact: state.pendingManualCompact,
+        browserCheckpoint: state.pendingBrowserCheckpoint,
+      });
+    }
 
     const toolCalls = Array.isArray(obj.tool_calls) ? obj.tool_calls : [];
     const tools = toolCalls.map((t) => t?.name).filter(Boolean);
@@ -595,6 +713,8 @@ function processLine(state, line) {
     state.pendingMediaCount = 0;
     state.pendingMediaTypes = new Set();
     state.pendingPayloads = [];
+    state.pendingManualCompact = false;
+    state.pendingBrowserCheckpoint = false;
   }
 }
 
@@ -665,23 +785,38 @@ function buildSnapshot(state) {
     },
     steps: steps.slice(-MAX_RECENT_STEPS),
     subagentEntries: [...state.subagentMap.values()],
+    compactionEvents: state.compactionEvents.slice(),
+    isBrowserHelper: state.isBrowserHelper,
   };
 }
 
-function readBytesRange(filePath, startOffset, endOffset) {
+function setCacheEntry(cacheMap, key, entry, maxEntries) {
+  cacheMap.delete(key);
+  cacheMap.set(key, entry);
+  if (cacheMap.size > maxEntries) {
+    cacheMap.delete(cacheMap.keys().next().value);
+  }
+}
+
+function positiveIntOr(value, fallback) {
+  const num = Number(value);
+  return Number.isFinite(num) && num >= 1 ? Math.floor(num) : fallback;
+}
+
+function readBytesRange(filePath, startOffset, endOffset, fs = DEFAULT_FS_OPS) {
   const len = Math.max(0, endOffset - startOffset);
   if (len === 0) return Buffer.alloc(0);
   const buf = Buffer.allocUnsafe(len);
-  const fd = openSync(filePath, 'r');
+  const fd = fs.openSync(filePath, 'r');
   let totalRead = 0;
   try {
     while (totalRead < len) {
-      const n = readSync(fd, buf, totalRead, len - totalRead, startOffset + totalRead);
+      const n = fs.readSync(fd, buf, totalRead, len - totalRead, startOffset + totalRead);
       if (n === 0) break;
       totalRead += n;
     }
   } finally {
-    closeSync(fd);
+    fs.closeSync(fd);
   }
   return totalRead === len ? buf : buf.subarray(0, totalRead);
 }
@@ -728,7 +863,12 @@ function makeUnreadableSnapshot(errorCode, errorMessage) {
   };
 }
 
-function isMissingFsError(err) {
+/**
+ * Return true when an error reflects a missing path rather than a permission/IO error.
+ * @param {unknown} err
+ * @returns {boolean}
+ */
+export function isMissingFsError(err) {
   return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
 }
 
@@ -738,22 +878,25 @@ function isMissingFsError(err) {
  *
  * @param {string} filePath
  * @param {Map<string, object>} [cacheMap]
+ * @param {{ fsOps?: object }} [options]
  * @returns {object|null}
  */
-export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
+export function parseTranscriptIncremental(filePath, cacheMap = new Map(), options = {}) {
   if (!filePath) return null;
+  const resolvedCache = cacheMap instanceof Map ? cacheMap : new Map();
+  const fs = options?.fsOps ? { ...DEFAULT_FS_OPS, ...options.fsOps } : DEFAULT_FS_OPS;
 
   let st;
   try {
-    st = statSync(filePath);
+    st = fs.statSync(filePath);
   } catch (err) {
-    cacheMap.delete(filePath);
+    resolvedCache.delete(filePath);
     if (isMissingFsError(err)) return null;
     return makeUnreadableSnapshot(err?.code, err?.message);
   }
 
   if (!st.isFile()) {
-    cacheMap.delete(filePath);
+    resolvedCache.delete(filePath);
     const isDir = st.isDirectory();
     return makeUnreadableSnapshot(
       isDir ? 'EISDIR' : 'EINVAL',
@@ -762,14 +905,15 @@ export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
   }
 
   try {
-    accessSync(filePath, constants.R_OK);
+    fs.accessSync(filePath, constants.R_OK);
   } catch (err) {
-    cacheMap.delete(filePath);
+    resolvedCache.delete(filePath);
+    if (isMissingFsError(err)) return null;
     return makeUnreadableSnapshot(err?.code || 'EACCES', err?.message);
   }
 
   const sig = `${st.mtimeMs}:${st.size}:${st.ino}`;
-  const cached = cacheMap.get(filePath);
+  const cached = resolvedCache.get(filePath);
 
   if (
     cached &&
@@ -778,8 +922,7 @@ export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
     cached.rawSize === st.size
   ) {
     // Refresh LRU position.
-    cacheMap.delete(filePath);
-    cacheMap.set(filePath, cached);
+    setCacheEntry(resolvedCache, filePath, cached, MAX_CACHE_ENTRIES);
     return { sig: cached.sig, ...cached.snapshot };
   }
 
@@ -801,9 +944,9 @@ export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
 
   let chunk;
   try {
-    chunk = readBytesRange(filePath, entry.offset, st.size);
+    chunk = readBytesRange(filePath, entry.offset, st.size, fs);
   } catch (err) {
-    cacheMap.delete(filePath);
+    resolvedCache.delete(filePath);
     if (isMissingFsError(err)) return null;
     return makeUnreadableSnapshot(err?.code, err?.message);
   }
@@ -816,65 +959,163 @@ export function parseTranscriptIncremental(filePath, cacheMap = new Map()) {
   entry.sig = sig;
   entry.snapshot = buildSnapshot(entry.state);
 
-  cacheMap.delete(filePath);
-  cacheMap.set(filePath, entry);
-  if (cacheMap.size > MAX_CACHE_ENTRIES) {
-    cacheMap.delete(cacheMap.keys().next().value);
-  }
+  setCacheEntry(resolvedCache, filePath, entry, MAX_CACHE_ENTRIES);
 
   return { sig, ...entry.snapshot };
 }
 
-function readHelperJsonFile(filePath, helperMap, allowFilenameId) {
+function readHelperJsonFile(filePath, helperMap, allowFilenameId, ctx) {
+  const { cache, fs, maxFileBytes, maxHelpers, maxCacheEntries } = ctx;
+  const fileKey = `file:${filePath}`;
+
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    cache?.delete(fileKey);
+    return;
+  }
+  if (!st.isFile() || st.size > maxFileBytes) {
+    cache?.delete(fileKey);
+    return;
+  }
+
+  const cached = cache?.get(fileKey);
+  if (
+    cached &&
+    cached.ino === st.ino &&
+    cached.mtimeMs === st.mtimeMs &&
+    cached.size === st.size &&
+    cached.allowFilenameId === allowFilenameId
+  ) {
+    setCacheEntry(cache, fileKey, cached, maxCacheEntries);
+    for (const entry of cached.entries) {
+      upsertHelperEntry(helperMap, entry.id, entry.role, maxHelpers);
+    }
+    return;
+  }
+
   let raw;
   try {
-    raw = readFileSync(filePath, 'utf8');
+    raw = fs.readFileSync(filePath, 'utf8');
   } catch {
+    cache?.delete(fileKey);
     return;
   }
-  let parsed;
+
+  const fileMap = new Map();
   try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  const before = helperMap.size;
-  collectHelpersFromValue(parsed, helperMap, false);
-  if (allowFilenameId && helperMap.size === before && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    const stem = basename(filePath, '.json');
-    if (HELPER_ID_RE.test(stem)) {
-      upsertHelperEntry(helperMap, stem, pickHelperRole(parsed));
+    const parsed = JSON.parse(raw);
+    collectHelpersFromValue(parsed, fileMap, false, maxHelpers);
+    if (allowFilenameId && fileMap.size === 0 && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const stem = basename(filePath, '.json');
+      if (ID_RE.test(stem)) {
+        upsertHelperEntry(fileMap, stem, pickHelperRole(parsed), maxHelpers);
+      }
     }
+  } catch {
+    // Cache empty entries for unchanged malformed JSON so repeated polls skip re-parsing.
+  }
+
+  const entries = [...fileMap.values()];
+  if (cache) {
+    setCacheEntry(
+      cache,
+      fileKey,
+      {
+        ino: st.ino,
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        allowFilenameId,
+        entries,
+      },
+      maxCacheEntries
+    );
+  }
+  for (const entry of entries) {
+    upsertHelperEntry(helperMap, entry.id, entry.role, maxHelpers);
   }
 }
 
 /**
  * Discover helper/worker records persisted under `<convDir>/.system_generated/`.
- * Strictly read-only; silently skips missing, unreadable, or malformed files.
+ * Strictly read-only, bounded by file size and entry count, and optionally mtime-cached.
  *
  * @param {string} convDir
+ * @param {{ cache?: Map<string, object>, maxFileBytes?: number, maxDirFiles?: number, maxHelpers?: number, maxCacheEntries?: number, fsOps?: object }} [options]
  * @returns {Array<{id: string, role: string}>}
  */
-export function discoverDiskHelpers(convDir) {
+export function discoverDiskHelpers(convDir, options = {}) {
   if (!convDir) return [];
+  const cache = options?.cache instanceof Map ? options.cache : null;
+  const fs = options?.fsOps ? { ...DEFAULT_FS_OPS, ...options.fsOps } : DEFAULT_FS_OPS;
+  const maxFileBytes = positiveIntOr(options?.maxFileBytes, DEFAULT_HELPER_MAX_FILE_BYTES);
+  const maxDirFiles = positiveIntOr(options?.maxDirFiles, DEFAULT_HELPER_DIR_MAX_FILES);
+  const maxHelpers = positiveIntOr(options?.maxHelpers, MAX_SUBAGENT_REFS);
+  const maxCacheEntries = positiveIntOr(options?.maxCacheEntries, MAX_HELPER_CACHE_ENTRIES);
+  const ctx = { cache, fs, maxFileBytes, maxHelpers, maxCacheEntries };
+
   const sysDir = join(convDir, '.system_generated');
   const helperMap = new Map();
 
   for (const sub of HELPER_SCAN_DIRS) {
     const dirPath = join(sysDir, sub);
-    let names;
+    const dirKey = `dir:${dirPath}`;
+    let dirSt;
     try {
-      names = readdirSync(dirPath).filter((n) => n.endsWith('.json')).sort();
+      dirSt = fs.statSync(dirPath);
     } catch {
+      cache?.delete(dirKey);
       continue;
     }
+    if (!dirSt.isDirectory()) {
+      cache?.delete(dirKey);
+      continue;
+    }
+
+    const cachedDir = cache?.get(dirKey);
+    let names;
+    if (
+      cachedDir &&
+      cachedDir.ino === dirSt.ino &&
+      cachedDir.mtimeMs === dirSt.mtimeMs &&
+      cachedDir.maxDirFiles === maxDirFiles
+    ) {
+      setCacheEntry(cache, dirKey, cachedDir, maxCacheEntries);
+      names = cachedDir.names;
+    } else {
+      try {
+        names = fs
+          .readdirSync(dirPath)
+          .filter((n) => n.endsWith('.json'))
+          .sort()
+          .slice(0, maxDirFiles);
+      } catch {
+        cache?.delete(dirKey);
+        continue;
+      }
+      if (cache) {
+        setCacheEntry(
+          cache,
+          dirKey,
+          {
+            ino: dirSt.ino,
+            mtimeMs: dirSt.mtimeMs,
+            maxDirFiles,
+            names,
+          },
+          maxCacheEntries
+        );
+      }
+    }
+
     for (const name of names) {
-      readHelperJsonFile(join(dirPath, name), helperMap, true);
+      readHelperJsonFile(join(dirPath, name), helperMap, true, ctx);
     }
   }
 
   for (const fileName of HELPER_SCAN_FILES) {
-    readHelperJsonFile(join(sysDir, fileName), helperMap, false);
+    readHelperJsonFile(join(sysDir, fileName), helperMap, false, ctx);
   }
 
   return [...helperMap.values()];
@@ -885,7 +1126,7 @@ export function discoverDiskHelpers(convDir) {
  *
  * @param {Array<{id: string, role?: string}>} subagentEntries
  * @param {string} parentConvId
- * @param {(convId: string) => string|null} findTranscriptPath
+ * @param {(convId: string) => string|object|null} findTranscriptPath
  * @param {Map<string, object>} [cacheMap]
  * @param {{ maxHelpers?: number, discoverHelpers?: (convId: string, transcriptPath: string|null) => Array<{id: string, role?: string}>, parentTranscriptPath?: string|null }} [options]
  * @returns {{ sigPart: string, summary: object|null }}
@@ -897,12 +1138,9 @@ export function aggregateSubagents(
   cacheMap = new Map(),
   options = {}
 ) {
-  const maxHelpers =
-    Number.isFinite(Number(options.maxHelpers)) && Number(options.maxHelpers) > 0
-      ? Math.floor(Number(options.maxHelpers))
-      : DEFAULT_MAX_HELPERS;
+  const maxHelpers = positiveIntOr(options?.maxHelpers, DEFAULT_MAX_HELPERS);
   const discoverHelpers =
-    typeof options.discoverHelpers === 'function' ? options.discoverHelpers : null;
+    typeof options?.discoverHelpers === 'function' ? options.discoverHelpers : null;
 
   const visited = new Set();
   if (parentConvId) visited.add(parentConvId);
@@ -913,7 +1151,7 @@ export function aggregateSubagents(
 
   const enqueue = (entry) => {
     const id = typeof entry?.id === 'string' ? entry.id.trim() : '';
-    if (!id || !HELPER_ID_RE.test(id)) return;
+    if (!id || !ID_RE.test(id)) return;
     const role = typeof entry?.role === 'string' ? entry.role.trim() : '';
 
     if (visited.has(id)) {
@@ -941,7 +1179,7 @@ export function aggregateSubagents(
 
   if (discoverHelpers && parentConvId) {
     try {
-      const rootDisk = discoverHelpers(parentConvId, options.parentTranscriptPath ?? null);
+      const rootDisk = discoverHelpers(parentConvId, options?.parentTranscriptPath ?? null);
       for (const entry of rootDisk || []) enqueue(entry);
     } catch {
       // Ignore unreadable helper discovery errors.
@@ -957,29 +1195,42 @@ export function aggregateSubagents(
   let freshInput = 0;
   let output = 0;
   let steps = 0;
-  const sigParts = [];
+  const sigTokens = [];
   const items = [];
 
   for (let i = 0; i < queue.length; i += 1) {
     const node = queue[i];
-    const subPath = findTranscriptPath ? findTranscriptPath(node.id) : null;
-    const snap = subPath ? parseTranscriptIncremental(subPath, cacheMap) : null;
+    const located = findTranscriptPath ? findTranscriptPath(node.id) : null;
+    const locator =
+      located && typeof located === 'object'
+        ? located
+        : { status: located ? 'found' : 'missing', path: located || null };
+    const subPath = locator.path || null;
 
+    const snap =
+      locator.status === 'unreadable'
+        ? { unreadable: true, errorCode: locator.errorCode }
+        : subPath
+          ? parseTranscriptIncremental(subPath, cacheMap)
+          : null;
+
+    let sigToken = 'pending';
     if (snap?.unreadable) {
-      sigParts.push(`${node.id}:unreadable:${snap.errorCode || 'ERR'}`);
+      const errorCode = snap.errorCode || 'EIO';
+      sigToken = `unreadable:${errorCode}`;
       items.push({
         id: node.id,
         role: node.role,
         modelLabel: 'Unreadable',
         unreadable: true,
-        errorCode: snap.errorCode || 'EIO',
+        errorCode,
         steps: 0,
         totalInput: 0,
         cacheHitPct: 0,
         output: 0,
       });
     } else if (snap && snap.hasData) {
-      sigParts.push(`${node.id}:${snap.sig}`);
+      sigToken = snap.sig;
       totalInput += snap.totals.totalInput;
       cacheRead += snap.totals.cacheRead;
       freshInput += snap.totals.freshInput;
@@ -995,7 +1246,7 @@ export function aggregateSubagents(
         output: snap.totals.output,
       });
     } else {
-      sigParts.push(`${node.id}:${snap?.sig || 'pending'}`);
+      sigToken = snap?.sig || 'pending';
       items.push({
         id: node.id,
         role: node.role,
@@ -1006,6 +1257,7 @@ export function aggregateSubagents(
         output: 0,
       });
     }
+    sigTokens.push(sigToken);
 
     if (snap && Array.isArray(snap.subagentEntries)) {
       for (const child of snap.subagentEntries) enqueue(child);
@@ -1020,11 +1272,14 @@ export function aggregateSubagents(
     }
   }
 
-  for (const item of items) {
+  const sigParts = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
     const node = queuedNodeById.get(item.id);
     if (node && node.role && !item.role) {
       item.role = node.role;
     }
+    sigParts.push(`${item.id}:${sigTokens[i]}:${encodeURIComponent(item.role || '')}`);
   }
 
   const cacheHitPct = totalInput > 0 ? Math.round((cacheRead / totalInput) * 1000) / 10 : 0;

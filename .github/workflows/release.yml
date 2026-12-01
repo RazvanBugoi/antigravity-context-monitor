@@ -21,7 +21,10 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Syntax check JS/MJS files
-        run: node --check sidecars/monitor/main.mjs sidecars/monitor/service.mjs sidecars/monitor/parser.mjs sidecars/monitor/app.js
+        run: |
+          for f in sidecars/monitor/*.mjs sidecars/monitor/*.js sidecars/monitor/test/*.mjs; do
+            node -c "$f" || exit 1
+          done
 
       - name: Run zero-dependency unit tests
         run: node --test sidecars/monitor/test/*.test.mjs
@@ -68,6 +71,7 @@ jobs:
           cp plugin.json README.md LICENSE "$PKG/"
           cp -R assets "$PKG/assets"
           cp sidecars/monitor/app.js \
+             sidecars/monitor/compaction-learner.mjs \
              sidecars/monitor/index.html \
              sidecars/monitor/main.mjs \
              sidecars/monitor/package.json \

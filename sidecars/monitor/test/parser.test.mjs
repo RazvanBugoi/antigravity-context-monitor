@@ -5,18 +5,23 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  ID_RE,
   aggregateSubagents,
   discoverDiskHelpers,
   formatModelName,
   inferContextWindow,
   inferModelMeta,
+  isMissingFsError,
   parseTranscriptIncremental,
 } from '../parser.mjs';
 
@@ -819,6 +824,354 @@ test('enforces visited-set cycle/diamond guards and maxHelpers cap without doubl
     const aggDefaultCap = aggregateSubagents(manyEntries, rootId, () => null, cache);
     assert.equal(aggDefaultCap.summary.count, 64);
     assert.equal(aggDefaultCap.summary.truncated, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ID_RE and isMissingFsError classify IDs and filesystem errors consistently', () => {
+  assert.equal(ID_RE.test('11111111-1111-1111-1111-111111111111'), true);
+  assert.equal(ID_RE.test('not-a-uuid'), false);
+  assert.equal(isMissingFsError({ code: 'ENOENT' }), true);
+  assert.equal(isMissingFsError({ code: 'ENOTDIR' }), true);
+  assert.equal(isMissingFsError({ code: 'EACCES' }), false);
+  assert.equal(isMissingFsError({ code: 'EISDIR' }), false);
+  assert.equal(isMissingFsError(null), false);
+});
+
+test('parseTranscriptIncremental returns null and evicts cache on TOCTOU ENOENT in accessSync', () => {
+  const dir = makeTempDir();
+  try {
+    const p = join(dir, 'transcript.jsonl');
+    writeFileSync(
+      p,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 4_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+
+    const cache = new Map();
+    const initial = parseTranscriptIncremental(p, cache);
+    assert.equal(initial.hasData, true);
+    assert.equal(cache.has(p), true);
+
+    // Simulate file disappearing after statSync succeeds and before accessSync executes.
+    const toctouRes = parseTranscriptIncremental(p, cache, {
+      fsOps: {
+        accessSync: () => {
+          throw Object.assign(new Error('ENOENT: vanished'), { code: 'ENOENT' });
+        },
+      },
+    });
+    assert.equal(toctouRes, null);
+    assert.equal(cache.has(p), false);
+
+    // Non-missing permission error on accessSync still reports unreadable.
+    const deniedRes = parseTranscriptIncremental(p, cache, {
+      fsOps: {
+        accessSync: () => {
+          throw Object.assign(new Error('EACCES: denied'), { code: 'EACCES' });
+        },
+      },
+    });
+    assert.equal(deniedRes.hasData, false);
+    assert.equal(deniedRes.unreadable, true);
+    assert.equal(deniedRes.errorCode, 'EACCES');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('aggregateSubagents preserves locator unreadable state and builds role-aware sigParts after backfill', () => {
+  const dir = makeTempDir();
+  try {
+    const rootId = '11111111-1111-1111-1111-111111111111';
+    const childId = '22222222-2222-2222-2222-222222222222';
+    const logs = join(dir, childId, '.system_generated', 'logs');
+    mkdirSync(logs, { recursive: true });
+    const childPath = join(logs, 'transcript.jsonl');
+    writeFileSync(
+      childPath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 2_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+
+    const cache = new Map();
+    const aggNoRole = aggregateSubagents(
+      [{ id: childId, role: '' }],
+      rootId,
+      () => ({ status: 'found', path: childPath }),
+      cache
+    );
+    assert.equal(aggNoRole.summary.items[0].role, '');
+
+    // Late backfill via second entry (or discoverHelpers) must update item.role AND change sigPart
+    const aggBackfilled = aggregateSubagents(
+      [{ id: childId, role: '' }, { id: childId, role: 'Late Backfilled Auditor' }],
+      rootId,
+      () => ({ status: 'found', path: childPath }),
+      cache
+    );
+    assert.equal(aggBackfilled.summary.items[0].role, 'Late Backfilled Auditor');
+    assert.notEqual(aggBackfilled.sigPart, aggNoRole.sigPart);
+
+    // Locator unreadable status (e.g. empty chmod 111 logs/ dir) must NOT downgrade to Pending
+    const aggUnreadableLoc = aggregateSubagents(
+      [{ id: childId, role: 'Blocked Helper' }],
+      rootId,
+      () => ({ status: 'unreadable', path: null, errorCode: 'EACCES' }),
+      cache
+    );
+    assert.equal(aggUnreadableLoc.summary.items[0].modelLabel, 'Unreadable');
+    assert.equal(aggUnreadableLoc.summary.items[0].unreadable, true);
+    assert.equal(aggUnreadableLoc.summary.items[0].errorCode, 'EACCES');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('discoverDiskHelpers enforces mtime caching (zero-read hits), maxFileBytes, maxDirFiles, and stem fallback', () => {
+  const dir = makeTempDir();
+  try {
+    const convId = '33333333-3333-3333-3333-333333333333';
+    const subA = 'aaaaaaaa-0000-0000-0000-000000000001';
+    const subB = 'bbbbbbbb-0000-0000-0000-000000000002';
+    const subC = 'cccccccc-0000-0000-0000-000000000003';
+    const subD = 'dddddddd-0000-0000-0000-000000000004';
+    const convDir = join(dir, convId);
+    const subDir = join(convDir, '.system_generated', 'subagents');
+    mkdirSync(subDir, { recursive: true });
+
+    // Stem fallback: <uuid>.json without inner conversationId/id
+    writeFileSync(
+      join(subDir, `${subA}.json`),
+      JSON.stringify({ subagentDescriptor: { role: 'Stem Fallback Role' } })
+    );
+    writeFileSync(
+      join(subDir, `${subB}.json`),
+      JSON.stringify({ conversationId: subB, role: 'Role B' })
+    );
+    // Oversized file (> maxFileBytes in bounded check below)
+    writeFileSync(
+      join(subDir, `${subC}.json`),
+      JSON.stringify({ conversationId: subC, role: 'Oversized C', pad: 'z'.repeat(600) })
+    );
+    writeFileSync(
+      join(subDir, `${subD}.json`),
+      JSON.stringify({ conversationId: subD, role: 'Skipped By Dir Cap D' })
+    );
+    writeFileSync(join(convDir, '.system_generated', 'broken.json'), '{broken');
+
+    let readdirCalls = 0;
+    let readFileCalls = 0;
+    const readPaths = [];
+    const fsOps = {
+      statSync,
+      readdirSync: (p) => {
+        readdirCalls += 1;
+        return readdirSync(p);
+      },
+      readFileSync: (p, enc) => {
+        readFileCalls += 1;
+        readPaths.push(p);
+        return readFileSync(p, enc);
+      },
+    };
+
+    const cache = new Map();
+    // 1. Poll 1 with maxDirFiles: 3 and maxFileBytes: 400 -> reads A, B (skips oversized C before readFileSync, skips D past cap)
+    const first = discoverDiskHelpers(convDir, {
+      cache,
+      maxDirFiles: 3,
+      maxFileBytes: 400,
+      fsOps,
+    });
+    assert.deepEqual(first, [
+      { id: subA, role: 'Stem Fallback Role' },
+      { id: subB, role: 'Role B' },
+    ]);
+    assert.equal(readdirCalls, 1);
+    assert.equal(readFileCalls, 2);
+    assert.equal(readPaths.some((p) => p.endsWith(`${subC}.json`)), false);
+    assert.equal(readPaths.some((p) => p.endsWith(`${subD}.json`)), false);
+
+    // 2. Poll 2 with unchanged stats -> ZERO readdirSync and ZERO readFileSync calls
+    readdirCalls = 0;
+    readFileCalls = 0;
+    const second = discoverDiskHelpers(convDir, {
+      cache,
+      maxDirFiles: 3,
+      maxFileBytes: 400,
+      fsOps,
+    });
+    assert.deepEqual(second, first);
+    assert.equal(readdirCalls, 0);
+    assert.equal(readFileCalls, 0);
+
+    // 3. Updating file B size/content invalidates only file B cache and reads updated role
+    writeFileSync(
+      join(subDir, `${subB}.json`),
+      JSON.stringify({ conversationId: subB, role: 'Updated Role B Longer' })
+    );
+    readFileCalls = 0;
+    const third = discoverDiskHelpers(convDir, {
+      cache,
+      maxDirFiles: 3,
+      maxFileBytes: 400,
+      fsOps,
+    });
+    assert.deepEqual(third, [
+      { id: subA, role: 'Stem Fallback Role' },
+      { id: subB, role: 'Updated Role B Longer' },
+    ]);
+    assert.equal(readFileCalls, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('enforces all masked parser guards: mixed exact+ambiguous returns, non-swarm filters in swarm steps, ERROR_MESSAGE & typeless records, stringified args, and compactionEvents', () => {
+  const dir = makeTempDir();
+  try {
+    const p = join(dir, 'transcript.jsonl');
+    const fakeReadUuid = 'ffffffff-1111-1111-1111-111111111111';
+    const fakeSearchUuid = 'ffffffff-2222-2222-2222-222222222222';
+    const realSwarmUuid = 'aaaaaaaa-3333-3333-3333-333333333333';
+    const strArgSubUuid = 'bbbbbbbb-4444-4444-4444-444444444444';
+
+    const lines = [
+      // Step 1: Parallel batch with swarm_status + read_file + search_web + invoke_subagent (stringified JSON args!)
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 20_000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+        tool_calls: [
+          { name: 'swarm_status' },
+          { name: 'read_file' },
+          { name: 'search_web' },
+          { name: 'invoke_subagent', args: JSON.stringify({ Role: 'Stringified Role', TypeName: 'research' }) },
+        ],
+      }),
+      // Mixed returns for Step 2:
+      // 1) Exact match via signature (read_file) containing fake swarm JSON -> must NOT extract helper, MUST credit read_file
+      JSON.stringify({
+        type: 'GENERIC',
+        source: 'MODEL',
+        content:
+          `Showing lines 1-10 of 20\n{"workers":[{"workerConversationId":"${fakeReadUuid}"}]}\n` +
+          'r'.repeat(4000),
+      }),
+      // 2) Exact match via search_web signature containing fake swarm JSON -> must NOT extract helper
+      JSON.stringify({
+        type: 'GENERIC',
+        source: 'MODEL',
+        content:
+          `The search for "swarm" returned the following summary:\n{"workers":[{"workerConversationId":"${fakeSearchUuid}"}]}\n` +
+          's'.repeat(1500),
+      }),
+      // 3) Valid invoke_subagent return matching stringified args Role
+      JSON.stringify({
+        type: 'GENERIC',
+        source: 'MODEL',
+        content: `Created the following subagent:\n{"conversationId":"${strArgSubUuid}"}`,
+      }),
+      // 4) Two opaque/swarm returns >= 1KB -> must be grouped into ambiguous parallel bucket alongside exact read_file/search_web!
+      JSON.stringify({
+        type: 'GENERIC',
+        source: 'MODEL',
+        content: `Swarm:\n{"workers":[{"workerConversationId":"${realSwarmUuid}","name":"Real Swarm"}]}\n` + 'w'.repeat(1200),
+      }),
+      JSON.stringify({
+        type: 'GENERIC',
+        source: 'MODEL',
+        content: 'Opaque heavy blob ' + 'o'.repeat(1400),
+      }),
+      // ERROR_MESSAGE carrying token counts + typeless SYSTEM entry -> BOTH must be ignored!
+      JSON.stringify({
+        type: 'ERROR_MESSAGE',
+        source: 'SYSTEM',
+        input_tokens: 99_999,
+        cache_read_tokens: 50_000,
+        output_tokens: 5_000,
+        error: 'Rate limit',
+      }),
+      JSON.stringify({
+        source: 'SYSTEM',
+        input_tokens: 88_888,
+        cache_read_tokens: 10_000,
+        output_tokens: 4_000,
+      }),
+      // Manual /compact prompt before next step
+      JSON.stringify({
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+      }),
+      // Step 2: typeless non-SYSTEM entry with token fields -> MUST be counted! Also compacts from 20k -> 5k under manualCompact
+      JSON.stringify({
+        source: 'MODEL',
+        model: 'gemini-4-neon-high',
+        input_tokens: 2_000,
+        cache_read_tokens: 3_000,
+        output_tokens: 120,
+      }),
+      // Step 3: genuine auto-compaction climb + drop
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 190_000,
+        output_tokens: 150,
+      }),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'gemini-4-neon-high',
+        input_tokens: 5_000,
+        cache_read_tokens: 45_000,
+        output_tokens: 100,
+      }),
+    ];
+    writeFileSync(p, lines.join('\n') + '\n');
+
+    const snap = parseTranscriptIncremental(p);
+    // ERROR_MESSAGE & typeless SYSTEM ignored; typeless non-SYSTEM counted -> 4 steps total
+    assert.equal(snap.modelSteps, 4);
+    assert.equal(snap.steps[1].totalContext, 5_000);
+
+    // Mixed exact + ambiguous heavyReturns on step 2 (index 1)
+    assert.equal(snap.steps[1].heavyReturns.length, 3);
+    assert.equal(snap.steps[1].heavyReturns[0].tool, 'read_file');
+    assert.equal(snap.steps[1].heavyReturns[1].tool, 'From 4 parallel actions');
+    assert.equal(snap.steps[1].heavyReturns[1].ambiguous, true);
+    assert.equal(snap.steps[1].heavyReturns[1].bytes > 2600, true);
+    assert.equal(snap.steps[1].heavyReturns[2].tool, 'search_web');
+
+    // Guarded helper extraction: fake UUIDs from read_file & search_web ignored; real swarm + stringified args extracted
+    const ids = snap.subagentEntries.map((e) => e.id);
+    assert.equal(ids.includes(fakeReadUuid), false);
+    assert.equal(ids.includes(fakeSearchUuid), false);
+    assert.deepEqual(snap.subagentEntries, [
+      { id: strArgSubUuid, role: 'Stringified Role' },
+      { id: realSwarmUuid, role: 'Real Swarm' },
+    ]);
+
+    // compactionEvents recorded per-gap manualCompact accurately and reset on subsequent step
+    assert.equal(snap.isBrowserHelper, false);
+    assert.equal(snap.compactionEvents.length, 2);
+    assert.equal(snap.compactionEvents[0].manualCompact, true);
+    assert.equal(snap.compactionEvents[0].preTokens, 20_000);
+    assert.equal(snap.compactionEvents[1].manualCompact, false);
+    assert.equal(snap.compactionEvents[1].preTokens, 200_000);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -11,13 +11,16 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ID_RE,
   aggregateSubagents,
   discoverDiskHelpers,
+  isMissingFsError,
   parseTranscriptIncremental,
 } from './parser.mjs';
+import { createCompactionLearner } from './compaction-learner.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-export const ID_RE = /^[0-9a-f-]{8,}$/i;
+export { ID_RE };
 export const NO_CACHE = { 'Cache-Control': 'no-store' };
 
 const TITLE_RETRY_MS = 15_000;
@@ -51,10 +54,6 @@ function safeReaddir(p) {
   } catch {
     return [];
   }
-}
-
-function isMissingFsError(err) {
-  return err?.code === 'ENOENT' || err?.code === 'ENOTDIR';
 }
 
 function hasBrainDir(dir) {
@@ -214,12 +213,13 @@ function createTitleFetcher() {
  * Create pure handler functions for the Context Monitor HTTP/sidecar API.
  *
  * @param {object} [options]
- * @returns {{ pluginVersion: string, handlePage: () => object, handleStatic: (route: string) => object|null, handleContext: (data?: object) => object }}
+ * @returns {{ pluginVersion: string, handlePage: () => object, handleStatic: (route: string) => object|null, handleContext: (data?: object) => object, whenScanReady: () => Promise<void> }}
  */
 export function createMonitorService(options = {}) {
   const baseDir = options.baseDir || __dirname;
   const pluginVersion = options.pluginVersion || readPluginVersion(baseDir);
   const parseCache = options.parseCache || new Map();
+  const diskHelperCache = options.diskHelperCache || new Map();
   const maxHelpers = options.maxHelpers;
   const getTitle =
     typeof options.getTitle === 'function' ? options.getTitle : createTitleFetcher();
@@ -236,6 +236,18 @@ export function createMonitorService(options = {}) {
       geminiRoot: options.geminiRoot,
     });
   };
+
+  const compactionLearner =
+    options.compactionLearner ||
+    createCompactionLearner({
+      appDataDirs: resolveAppDataDirs,
+      maxFiles: options.scanMaxFiles,
+      maxFileBytes: options.scanMaxFileBytes,
+      maxTotalBytes: options.scanMaxTotalBytes,
+      maxBrainDirs: options.scanMaxBrainDirs,
+      fsPromises: options.scanFsPromises,
+      fsOps: options.helperFsOps,
+    });
 
   function handlePage() {
     const html = readFileSync(join(baseDir, 'index.html'), 'utf-8').replaceAll(
@@ -325,12 +337,7 @@ export function createMonitorService(options = {}) {
       };
     }
 
-    const findHelperTranscriptPath = (helperId) => {
-      const helperLoc = locateTranscript(helperId, dirs);
-      return helperLoc.status === 'found' || helperLoc.status === 'unreadable'
-        ? helperLoc.path
-        : null;
-    };
+    const findHelperTranscript = (helperId) => locateTranscript(helperId, dirs);
 
     const discoverHelpers = (helperId, transcriptPath) => {
       const convDirs = [];
@@ -343,16 +350,20 @@ export function createMonitorService(options = {}) {
       }
       const found = [];
       for (const convDir of convDirs) {
-        for (const item of discoverDiskHelpers(convDir)) found.push(item);
+        const helperItems = discoverDiskHelpers(convDir, {
+          cache: diskHelperCache,
+          ...(options.helperFsOps ? { fsOps: options.helperFsOps } : {}),
+        });
+        for (const item of helperItems) found.push(item);
       }
       return found;
     };
 
-    const { subagentEntries, ...publicSnap } = snap;
+    const { subagentEntries, compactionEvents, isBrowserHelper, ...publicSnap } = snap;
     const sub = aggregateSubagents(
       subagentEntries,
       convId,
-      findHelperTranscriptPath,
+      findHelperTranscript,
       parseCache,
       {
         maxHelpers,
@@ -361,7 +372,20 @@ export function createMonitorService(options = {}) {
       }
     );
 
-    const etag = `${pluginVersion}|${convId}|${snap.sig}|${title}|${sub.sigPart}`;
+    if (sub.summary?.items?.length) {
+      compactionLearner.markHelpers(sub.summary.items.map((item) => item.id));
+    }
+    compactionLearner.recordLiveTranscript(convId, compactionEvents, {
+      isBrowserHelper: Boolean(isBrowserHelper),
+    });
+
+    const compactionGuide = compactionLearner.getGuide(
+      publicSnap.model,
+      publicSnap.contextWindow
+    );
+    const guideSig = `${compactionGuide.scanState}:${compactionGuide.observedCompactTokens ?? 'none'}:${compactionGuide.sampleCount}:${compactionGuide.heavyAt}:${compactionGuide.heavyBasis}`;
+
+    const etag = `${pluginVersion}|${convId}|${snap.sig}|${title}|${sub.sigPart}|${guideSig}`;
     if (data?.etag && data.etag === etag) {
       return { unchanged: true, etag };
     }
@@ -372,6 +396,7 @@ export function createMonitorService(options = {}) {
       title,
       etag,
       subagents: sub.summary,
+      compactionGuide,
       ...publicSnap,
       ...(publicSnap.hasData ? {} : { reason: 'waiting_for_first_turn' }),
     };
@@ -382,5 +407,6 @@ export function createMonitorService(options = {}) {
     handlePage,
     handleStatic,
     handleContext,
+    whenScanReady: () => compactionLearner.whenReady(),
   };
 }

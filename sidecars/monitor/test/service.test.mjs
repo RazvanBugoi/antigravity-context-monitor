@@ -1,16 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendFileSync,
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ID_RE,
   NO_CACHE,
   createMonitorService,
   findAppDataDirs,
@@ -331,6 +336,265 @@ test('handleContext aggregates disk helpers, nested subagents, and invalidates E
     assert.equal(snap2.subagents.totalInput, 13_000);
     assert.equal(snap2.subagents.output, 190);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('handleContext exposes frozen compactionGuide, invalidates ETag on scan completion, live promotion, and model switch', async () => {
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    const peerA = '77777777-0000-0000-0000-000000000001';
+    const peerB = '77777777-0000-0000-0000-000000000002';
+    const activeId = '77777777-0000-0000-0000-000000000003';
+
+    assert.equal(ID_RE.test(activeId), true);
+
+    const writeConv = (id, records) => {
+      const logs = join(appData, 'brain', id, '.system_generated', 'logs');
+      mkdirSync(logs, { recursive: true });
+      const file = join(logs, 'transcript.jsonl');
+      writeFileSync(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      return file;
+    };
+
+    // Archived peers establish learned auto-compact for gemini-4-neon-high at 310k (median of 300k & 320k)
+    writeConv(peerA, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 300_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 80_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    writeConv(peerB, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 320_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 70_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+
+    const activePath = writeConv(activeId, [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 90_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+
+    const svc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      getTitle: () => 'Active Chat',
+    });
+
+    // 1. Immediate call returns 'scanning' with starter guide and strips internal fields
+    const snapScanning = svc.handleContext({ conversationId: activeId });
+    assert.equal(snapScanning.hasData, true);
+    assert.equal(snapScanning.compactionEvents, undefined);
+    assert.equal(snapScanning.isBrowserHelper, undefined);
+    assert.equal(Object.isFrozen(snapScanning.compactionGuide), true);
+    assert.deepEqual(snapScanning.compactionGuide, {
+      observedCompactTokens: null,
+      sampleCount: 0,
+      heavyAt: 160_000,
+      heavyBasis: 'starter_default',
+      scanState: 'scanning',
+    });
+
+    // 2. When background scan finishes, ETag invalidates even though activePath is unchanged
+    await svc.whenScanReady();
+    const snapReady = svc.handleContext({ conversationId: activeId, etag: snapScanning.etag });
+    assert.equal(snapReady.unchanged, undefined);
+    assert.notEqual(snapReady.etag, snapScanning.etag);
+    assert.deepEqual(snapReady.compactionGuide, {
+      observedCompactTokens: 310_000,
+      sampleCount: 2,
+      heavyAt: 232_500,
+      heavyBasis: 'learned',
+      scanState: 'ready',
+    });
+
+    // Steady state short-circuits
+    assert.deepEqual(svc.handleContext({ conversationId: activeId, etag: snapReady.etag }), {
+      unchanged: true,
+      etag: snapReady.etag,
+    });
+
+    // 3. Active model switches to unlearned claude-sonnet-4-5 -> starter_capped 140k, ETag changes
+    appendFileSync(
+      activePath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 172_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+    const snapSwitched = svc.handleContext({ conversationId: activeId, etag: snapReady.etag });
+    assert.notEqual(snapSwitched.etag, snapReady.etag);
+    assert.deepEqual(snapSwitched.compactionGuide, {
+      observedCompactTokens: null,
+      sampleCount: 0,
+      heavyAt: 140_000,
+      heavyBasis: 'starter_capped',
+      scanState: 'ready',
+    });
+
+    // 4. Live auto-compaction on active chat promotes claude-sonnet-4-5 (0 -> 1) and invalidates ETag
+    appendFileSync(
+      activePath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 42_000,
+        cache_read_tokens: 0,
+        output_tokens: 50,
+      }) + '\n'
+    );
+    const snapPromoted = svc.handleContext({ conversationId: activeId, etag: snapSwitched.etag });
+    assert.notEqual(snapPromoted.etag, snapSwitched.etag);
+    assert.deepEqual(snapPromoted.compactionGuide, {
+      observedCompactTokens: 172_000,
+      sampleCount: 1,
+      heavyAt: 129_000,
+      heavyBasis: 'learned',
+      scanState: 'ready',
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hasBrainDir retains EACCES appData dirs and service reports unreadable empty helper logs dirs, role backfill ETags, and cached helper scans', async () => {
+  const dir = makeTempDir();
+  const protectedPaths = [];
+  try {
+    // 1. hasBrainDir EACCES retention on findAppDataDirs + handleContext
+    if (CAN_TEST_CHMOD) {
+      const restrictedRoot = join(dir, 'restricted-gemini');
+      const appDataProtected = join(restrictedRoot, 'antigravity');
+      const sidecarData = join(appDataProtected, 'sidecar_data', 'context-monitor');
+      const brainDir = join(appDataProtected, 'brain');
+      const convId = '88888888-0000-0000-0000-000000000001';
+      mkdirSync(sidecarData, { recursive: true });
+      mkdirSync(join(brainDir, convId, '.system_generated', 'logs'), { recursive: true });
+
+      chmodSync(brainDir, 0o000);
+      protectedPaths.push([brainDir, 0o755]);
+
+      assert.deepEqual(findAppDataDirs({ executableDataDir: sidecarData }), [appDataProtected]);
+      assert.deepEqual(findAppDataDirs({ executableDataDir: '', geminiRoot: restrictedRoot }), [
+        appDataProtected,
+      ]);
+
+      const svcRestricted = createMonitorService({
+        baseDir: MONITOR_DIR,
+        executableDataDir: sidecarData,
+        getTitle: () => 'Protected Brain',
+      });
+      const restrictedRes = svcRestricted.handleContext({ conversationId: convId });
+      assert.equal(restrictedRes.hasData, false);
+      assert.equal(restrictedRes.reason, 'unreadable');
+      assert.equal(restrictedRes.errorCode, 'EACCES');
+      await svcRestricted.whenScanReady();
+    }
+
+    // 2. Helper unreadable empty logs/ dir + role backfill ETag invalidation + cached disk helpers
+    const appData = join(dir, 'antigravity');
+    const rootId = '99999999-0000-0000-0000-000000000001';
+    const helperEmptyLogsId = '99999999-0000-0000-0000-000000000002';
+    const helperRoleId = '99999999-0000-0000-0000-000000000003';
+
+    const rootLogs = join(appData, 'brain', rootId, '.system_generated', 'logs');
+    mkdirSync(rootLogs, { recursive: true });
+    writeFileSync(
+      join(rootLogs, 'transcript.jsonl'),
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        model: 'claude-sonnet-4-5',
+        input_tokens: 10_000,
+        cache_read_tokens: 0,
+        output_tokens: 100,
+      }) + '\n'
+    );
+
+    const rootSubDir = join(appData, 'brain', rootId, '.system_generated', 'subagents');
+    mkdirSync(rootSubDir, { recursive: true });
+    const roleJsonPath = join(rootSubDir, `${helperRoleId}.json`);
+    writeFileSync(roleJsonPath, JSON.stringify({ conversationId: helperRoleId }));
+
+    if (CAN_TEST_CHMOD) {
+      writeFileSync(
+        join(rootSubDir, `${helperEmptyLogsId}.json`),
+        JSON.stringify({ conversationId: helperEmptyLogsId, role: 'Locked Empty Dir' })
+      );
+      const lockedHelperLogs = join(
+        appData,
+        'brain',
+        helperEmptyLogsId,
+        '.system_generated',
+        'logs'
+      );
+      mkdirSync(lockedHelperLogs, { recursive: true });
+      // chmod 111 (execute-only, empty logs/ dir) -> must report Unreadable + EACCES, never Pending
+      chmodSync(lockedHelperLogs, 0o111);
+      protectedPaths.push([lockedHelperLogs, 0o755]);
+    }
+
+    let helperReaddirCalls = 0;
+    let helperReadFileCalls = 0;
+    const svc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      getTitle: () => 'Helper Caching & Roles',
+      helperFsOps: {
+        statSync,
+        readdirSync: (p) => {
+          helperReaddirCalls += 1;
+          return readdirSync(p);
+        },
+        readFileSync: (p, enc) => {
+          helperReadFileCalls += 1;
+          return readFileSync(p, enc);
+        },
+      },
+    });
+    await svc.whenScanReady();
+
+    // Reset counters after startup scan so we strictly measure handleContext() polling
+    helperReaddirCalls = 0;
+    helperReadFileCalls = 0;
+    const snap1 = svc.handleContext({ conversationId: rootId });
+    assert.ok(helperReaddirCalls >= 1);
+    assert.ok(helperReadFileCalls >= 1);
+
+    const roleItem1 = snap1.subagents.items.find((it) => it.id === helperRoleId);
+    assert.equal(roleItem1.role, '');
+    if (CAN_TEST_CHMOD) {
+      const lockedItem = snap1.subagents.items.find((it) => it.id === helperEmptyLogsId);
+      assert.equal(lockedItem.modelLabel, 'Unreadable');
+      assert.equal(lockedItem.unreadable, true);
+      assert.equal(lockedItem.errorCode, 'EACCES');
+    }
+
+    // Repeated poll on unchanged disk helper dirs must hit mtime cache with zero readdirSync/readFileSync
+    helperReaddirCalls = 0;
+    helperReadFileCalls = 0;
+    const pollCached = svc.handleContext({ conversationId: rootId, etag: snap1.etag });
+    assert.deepEqual(pollCached, { unchanged: true, etag: snap1.etag });
+    assert.equal(helperReaddirCalls, 0);
+    assert.equal(helperReadFileCalls, 0);
+
+    // Late role backfill in helper JSON file updates item.role and invalidates ETag
+    writeFileSync(
+      roleJsonPath,
+      JSON.stringify({ conversationId: helperRoleId, role: 'Backfilled Researcher' })
+    );
+    const snap2 = svc.handleContext({ conversationId: rootId, etag: snap1.etag });
+    assert.equal(snap2.unchanged, undefined);
+    assert.notEqual(snap2.etag, snap1.etag);
+    const roleItem2 = snap2.subagents.items.find((it) => it.id === helperRoleId);
+    assert.equal(roleItem2.role, 'Backfilled Researcher');
+  } finally {
+    for (const [p, mode] of protectedPaths) {
+      try {
+        chmodSync(p, mode);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
