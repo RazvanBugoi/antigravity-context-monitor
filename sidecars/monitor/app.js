@@ -124,6 +124,8 @@
     const caf = env.cancelAnimationFrame ?? win.cancelAnimationFrame?.bind(win) ?? clearT;
     const now = env.now ?? (() => Date.now());
     const log = env.console ?? console;
+    const chartGuides =
+      env.chartGuides ?? win.__ContextMonitorChartGuides ?? globalThis.__ContextMonitorChartGuides ?? null;
 
     const $ = (id) => doc.getElementById(id);
     const params = new SearchParams(loc?.search || '');
@@ -317,24 +319,27 @@
     function positionTooltip(clientX, clientY, anchorEl) {
       const el = getTooltipEl();
       if (!el || el.classList.contains('hidden')) return;
+      const hasCoords = typeof clientX === 'number' && typeof clientY === 'number';
+      if (!hasCoords && !anchorEl) return;
       const margin = 8;
       const vw = win.innerWidth;
       const vh = win.innerHeight;
+      // Reset prior edge coordinates before measuring so max-width does not wrap against an old left/top.
+      el.style.left = '0px';
+      el.style.top = '0px';
       const rect = el.getBoundingClientRect();
 
       let x;
       let y;
-      if (typeof clientX === 'number' && typeof clientY === 'number') {
+      if (hasCoords) {
         x = clientX - rect.width / 2;
         y = clientY - rect.height - 12;
         if (y < margin) y = clientY + 14;
-      } else if (anchorEl) {
+      } else {
         const ar = anchorEl.getBoundingClientRect();
         x = ar.left + ar.width / 2 - rect.width / 2;
         y = ar.top - rect.height - 8;
         if (y < margin) y = ar.bottom + 8;
-      } else {
-        return;
       }
 
       x = Math.max(margin, Math.min(vw - rect.width - margin, x));
@@ -467,32 +472,58 @@
     function buildSubagentsTooltip() {
       const sub = lastSnap?.subagents;
       if (!sub || !sub.count) return '';
-      const items = (sub.items || []).slice(0, 6);
+      const allItems = Array.isArray(sub.items) ? sub.items : [];
+      const items = allItems.slice(0, 6);
+      const totalInput = Number(sub.totalInput) || 0;
+      const cacheHitPct = Number(sub.cacheHitPct) || 0;
+      const steps = Number(sub.steps) || 0;
+      const output = Number(sub.output) || 0;
+      const hasUnreadable = allItems.some((it) => Boolean(it?.unreadable));
+
       const listHtml = items
         .map((it) => {
-          const label = it.role ? `${it.role}` : it.id.slice(0, 8);
-          const right = it.steps > 0
-            ? `${fmtTokens(it.totalInput)} · ${it.cacheHitPct.toFixed(0)}%`
-            : it.modelLabel || 'Pending';
+          if (!it || typeof it !== 'object') return '';
+          const label = it.role ? String(it.role) : it.id ? String(it.id).slice(0, 8) : 'Helper';
+          const itSteps = Number(it.steps) || 0;
+          const itInput = Number(it.totalInput) || 0;
+          const itHit = Number(it.cacheHitPct) || 0;
+          let right;
+          if (it.unreadable) {
+            right = it.errorCode ? `Unreadable (${it.errorCode})` : 'Unreadable';
+          } else if (itSteps > 0) {
+            right = `${fmtTokens(itInput)} · ${itHit.toFixed(0)}%`;
+          } else {
+            right = it.modelLabel || 'Pending';
+          }
           return `<div class="tt-row"><span class="tt-k">${esc(label)}</span><span class="tt-v">${esc(right)}</span></div>`;
         })
         .join('');
-      const more = sub.items.length > items.length
-        ? `<div class="tt-note">+${sub.items.length - items.length} more subagent${sub.items.length - items.length === 1 ? '' : 's'}</div>`
+      const listHeader = listHtml
+        ? '<div class="tt-note" style="margin-bottom:3px">Child transcripts in this session:</div>'
+        : '';
+      const more = allItems.length > items.length
+        ? `<div class="tt-note">+${allItems.length - items.length} more subagent${allItems.length - items.length === 1 ? '' : 's'}</div>`
+        : '';
+      const unreadableNote = hasUnreadable
+        ? '<div class="tt-note">Unreadable helper transcripts are excluded from subagent totals.</div>'
         : '';
       const truncNote = sub.truncated
         ? `<div class="tt-note">Stopped at ${sub.count} helper cap to keep polling fast.</div>`
         : '';
-      return `<div class="tt-head"><span>Subagents (${sub.count}${sub.truncated ? '+' : ''})</span><span>${fmtTokens(sub.totalInput)} in</span></div>
-        <div class="tt-row"><span class="tt-k">Combined cache hit</span><span class="tt-v">${sub.cacheHitPct.toFixed(1)}%</span></div>
-        <div class="tt-row"><span class="tt-k">Steps / Output</span><span class="tt-v">${sub.steps} / ${fmtTokens(sub.output)}</span></div>
-        <div class="tt-note" style="margin-bottom:3px">Child transcripts in this session:</div>
-        ${listHtml}${more}${truncNote}`;
+      return `<div class="tt-head"><span>Subagents (${sub.count}${sub.truncated ? '+' : ''})</span><span>${fmtTokens(totalInput)} in</span></div>
+        <div class="tt-row"><span class="tt-k">Combined cache hit</span><span class="tt-v">${cacheHitPct.toFixed(1)}%</span></div>
+        <div class="tt-row"><span class="tt-k">Steps / Output</span><span class="tt-v">${steps} / ${fmtTokens(output)}</span></div>
+        ${listHeader}${listHtml}${more}${unreadableNote}${truncNote}`;
     }
 
     function buildTooltipHtml(target) {
       const key = target.dataset?.tt;
       if (!key) return '';
+      if (key === 'guide-heavy' || key === 'guide-compact') {
+        if (!lastSnap?.hasData || !chartGuides?.buildGuideTooltipHtml) return '';
+        const thresholds = chartGuides.resolveGuideThresholds(lastSnap);
+        return chartGuides.buildGuideTooltipHtml(key, lastSnap, thresholds);
+      }
       if (key === 'ctx-limit') return buildCtxLimitTooltip();
       if (key === 'last-cached') return buildSplitTooltip('last', 'cached');
       if (key === 'last-fresh') return buildSplitTooltip('last', 'fresh');
@@ -684,6 +715,7 @@
       if (wrap) reconcileChildren(wrap, [], (s) => String(s.turnNum), createBarNode, () => {});
       if (list) reconcileChildren(list, [], (s) => String(s.turnNum), createStepRowNode, () => {});
       if (xAxis) xAxis.textContent = '';
+      chartGuides?.clearChartGuides?.(doc);
     }
 
     function blurDashboardFocus() {
@@ -700,6 +732,7 @@
       clearStepHighlights();
       blurDashboardFocus();
       clearDynamicLists();
+      $('dashboard')?.classList.add('hidden');
       lastSnap = null;
       stepByTurn.clear();
     }
@@ -959,7 +992,7 @@
       freshEl.style.height = `${freshShare.toFixed(2)}%`;
     }
 
-    function renderChart(steps) {
+    function renderChart(steps, snap = lastSnap) {
       const wrap = $('chart-wrap');
       const yMaxEl = $('chart-y-max');
       const yMidEl = $('chart-y-mid');
@@ -970,10 +1003,15 @@
         yMaxEl.textContent = '0';
         yMidEl.textContent = '0';
         xAxisEl.textContent = '';
+        chartGuides?.clearChartGuides?.(doc);
         return;
       }
-      const rawMax = Math.max(...chartSteps.map((s) => s.totalContext), 1);
-      const scaleMax = niceScaleMax(rawMax);
+
+      const thresholds = chartGuides?.resolveGuideThresholds?.(snap) || null;
+      const layout = chartGuides?.computeChartLayout?.(chartSteps, thresholds) || null;
+      const scaleMax = layout
+        ? layout.scaleMax
+        : niceScaleMax(Math.max(...chartSteps.map((s) => s.totalContext), 1));
       yMaxEl.textContent = fmtTokens(scaleMax);
       yMidEl.textContent = fmtTokens(scaleMax / 2);
 
@@ -996,6 +1034,10 @@
       }
       if (xAxisEl.children[0].textContent !== leftText) xAxisEl.children[0].textContent = leftText;
       if (xAxisEl.children[1].textContent !== rightText) xAxisEl.children[1].textContent = rightText;
+
+      if (chartGuides && layout && thresholds) {
+        chartGuides.renderChartGuides(doc, layout, thresholds);
+      }
     }
 
     function buildStepChips(s) {
@@ -1235,17 +1277,7 @@
       el.innerHTML = `<span class="sub-pair"><span class="sub-dot cached"></span>${fmtTokens(cachedTok)} cached</span><span class="sub-pair"><span class="sub-dot fresh"></span>${fmtTokens(freshTok)} fresh</span>`;
     }
 
-    function render(snap) {
-      if (destroyed) return;
-      const prevConvId = renderedConvId;
-      const nextConvId = snap.conversationId || getConvId() || '';
-      const convSwitched = Boolean(prevConvId && nextConvId !== prevConvId);
-
-      if (convSwitched) {
-        showAllSteps = false;
-        resetConversationState();
-      }
-
+    function applySnapshotRender(snap, nextConvId, convSwitched) {
       const prevFocusDesc = !convSwitched && snap.hasData ? captureFocusDesc() : null;
 
       lastSnap = snap;
@@ -1403,7 +1435,7 @@
 
       reconcilingDom = true;
       try {
-        renderChart(snap.steps);
+        renderChart(snap.steps, snap);
         renderSteps(snap.steps);
       } finally {
         reconcilingDom = false;
@@ -1411,6 +1443,34 @@
 
       restoreFocusIfNeeded(prevFocusDesc);
       syncActiveTooltip();
+    }
+
+    function render(snap) {
+      if (destroyed) return;
+      const prevConvId = renderedConvId;
+      const nextConvId = snap?.conversationId || getConvId() || '';
+      const convSwitched = Boolean(prevConvId && nextConvId !== prevConvId);
+      const prevLastSnap = lastSnap;
+
+      if (convSwitched) {
+        showAllSteps = false;
+        resetConversationState();
+      }
+
+      try {
+        applySnapshotRender(snap, nextConvId, convSwitched);
+      } catch (err) {
+        if (convSwitched || !prevLastSnap) {
+          resetConversationState();
+        } else {
+          try {
+            applySnapshotRender(prevLastSnap, prevConvId, false);
+          } catch {
+            resetConversationState();
+          }
+        }
+        throw err;
+      }
     }
 
     function setLive(ok, detail = '') {
@@ -1455,6 +1515,7 @@
       }
 
       let data = null;
+      let fetchErr = null;
       try {
         const qs = new SearchParams();
         if (convId) qs.set('conversationId', convId);
@@ -1464,38 +1525,39 @@
         const res = await f(`/api/context?${qs.toString()}`, { method: 'GET' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         data = await res.json();
-
-        if (destroyed) {
-          pollInFlight = false;
-          return;
+        if (!data || typeof data !== 'object') {
+          throw new Error('Invalid response payload');
         }
-
-        lastOk = now();
-        consecutiveErrors = 0;
-        lastErr = '';
       } catch (err) {
-        if (destroyed) {
-          pollInFlight = false;
-          return;
-        }
-        consecutiveErrors += 1;
-        lastErr = err?.message || String(err || 'network error');
-        log.warn('[context-monitor] poll failed:', err);
+        fetchErr = err;
       }
 
-      if (data && !destroyed) {
-        if (getConvId() !== convId) {
-          pollInFlight = false;
-          poll();
-          return;
-        }
+      if (destroyed) {
+        pollInFlight = false;
+        return;
+      }
+
+      if (getConvId() !== convId) {
+        pollInFlight = false;
+        poll();
+        return;
+      }
+
+      if (fetchErr) {
+        consecutiveErrors += 1;
+        lastErr = fetchErr?.message || String(fetchErr || 'network error');
+        log.warn('[context-monitor] poll failed:', fetchErr);
+      } else {
         try {
           if (!data.unchanged) {
-            etag = data.etag || '';
             render(data);
+            etag = data.etag || '';
           } else {
             renderFreshness();
           }
+          lastOk = now();
+          consecutiveErrors = 0;
+          lastErr = '';
         } catch (err) {
           consecutiveErrors += 1;
           lastErr = `render: ${err?.message || String(err)}`;

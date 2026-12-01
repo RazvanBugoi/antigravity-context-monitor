@@ -26,7 +26,7 @@ app.page('/', () => {
   });
 });
 
-for (const route of ['/styles.css', '/app.js']) {
+for (const route of ['/styles.css', '/chart-guides.js', '/app.js']) {
   app.api(
     route,
     () => {

@@ -28,6 +28,7 @@ const MAX_TITLE_CACHE = 128;
 
 const STATIC_ROUTES = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
+  '/chart-guides.js': ['chart-guides.js', 'application/javascript; charset=utf-8'],
   '/app.js': ['app.js', 'application/javascript; charset=utf-8'],
 };
 

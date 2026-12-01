@@ -71,6 +71,7 @@ jobs:
           cp plugin.json README.md LICENSE "$PKG/"
           cp -R assets "$PKG/assets"
           cp sidecars/monitor/app.js \
+             sidecars/monitor/chart-guides.js \
              sidecars/monitor/compaction-learner.mjs \
              sidecars/monitor/index.html \
              sidecars/monitor/main.mjs \

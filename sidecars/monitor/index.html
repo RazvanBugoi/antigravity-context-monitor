@@ -126,16 +126,46 @@
             <span id="chart-y-mid">0</span>
             <span>0</span>
           </div>
-          <div class="chart-plot">
+          <div id="chart-plot" class="chart-plot">
             <div class="chart-grid" aria-hidden="true">
               <div class="chart-grid-line"></div>
               <div class="chart-grid-line"></div>
               <div class="chart-grid-line"></div>
             </div>
             <div id="chart-wrap" class="chart-wrap"></div>
+            <div id="chart-guides" class="chart-guides">
+              <div id="guide-line-heavy" class="guide-line hidden">
+                <svg preserveAspectRatio="none" viewBox="0 0 100 3" aria-hidden="true">
+                  <line x1="0" y1="1.5" x2="100" y2="1.5" stroke="var(--cm-guide-heavy)" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke"/>
+                </svg>
+                <button id="guide-pill-heavy" class="guide-pill heavy" type="button" data-tt="guide-heavy"></button>
+              </div>
+              <div id="guide-line-compact" class="guide-line hidden">
+                <svg preserveAspectRatio="none" viewBox="0 0 100 3" aria-hidden="true">
+                  <line x1="0" y1="1.5" x2="100" y2="1.5" stroke="var(--cm-guide-compact)" stroke-width="1.5" stroke-dasharray="2 3" vector-effect="non-scaling-stroke"/>
+                </svg>
+                <button id="guide-pill-compact" class="guide-pill compact" type="button" data-tt="guide-compact"></button>
+              </div>
+            </div>
           </div>
           <div id="chart-axis-x" class="chart-x muted"></div>
         </div>
+        <div id="chart-guide-strip" class="chart-guide-strip">
+          <button id="guide-key-heavy" class="guide-key" type="button" data-tt="guide-heavy">
+            <svg class="dash-sample" viewBox="0 0 16 2" aria-hidden="true">
+              <line x1="0" y1="1" x2="16" y2="1" stroke="var(--cm-guide-heavy)" stroke-width="2" stroke-dasharray="4 3"/>
+            </svg>
+            <span id="guide-key-heavy-text"></span>
+          </button>
+          <button id="guide-key-compact" class="guide-key hidden" type="button" data-tt="guide-compact">
+            <svg class="dash-sample" viewBox="0 0 16 2" aria-hidden="true">
+              <line x1="0" y1="1" x2="16" y2="1" stroke="var(--cm-guide-compact)" stroke-width="2" stroke-dasharray="2 3"/>
+            </svg>
+            <span id="guide-key-compact-text"></span>
+          </button>
+          <span id="guide-key-unlearned" class="hidden"></span>
+        </div>
+        <div id="chart-advice" class="guide-advice"></div>
       </section>
 
       <!-- Step-by-Step Table -->
@@ -159,6 +189,7 @@
 
   <div id="cm-tooltip" class="cm-tooltip hidden" role="tooltip"></div>
 
+  <script src="/chart-guides.js?v={{VERSION}}"></script>
   <script src="/app.js?v={{VERSION}}"></script>
 </body>
 </html>

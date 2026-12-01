@@ -15,6 +15,14 @@
   --cm-warn-text: #92400e;
   --cm-danger: #dc2626;
   --cm-danger-text: #b91c1c;
+  --cm-guide-heavy: #c26905;
+  --cm-guide-heavy-text: #854106;
+  --cm-guide-heavy-bg: #fef6e7;
+  --cm-guide-heavy-border: #c26905;
+  --cm-guide-compact: #d94848;
+  --cm-guide-compact-text: #b22222;
+  --cm-guide-compact-bg: #fdf0ef;
+  --cm-focus-ring: #1d4ed8;
   --cm-font: var(--font-family, "Google Sans Flex", "Google Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   --cm-mono: var(--editor-font-family, "Google Sans Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 }
@@ -30,6 +38,14 @@
   --cm-warn-text: #fbbf24;
   --cm-danger: #f87171;
   --cm-danger-text: #f87171;
+  --cm-guide-heavy: #f59e0b;
+  --cm-guide-heavy-text: #fbbf24;
+  --cm-guide-heavy-bg: #2d2312;
+  --cm-guide-heavy-border: #d97706;
+  --cm-guide-compact: #fb716c;
+  --cm-guide-compact-text: #ff8a85;
+  --cm-guide-compact-bg: #311d1e;
+  --cm-focus-ring: #60a5fa;
 }
 
 * {
@@ -162,6 +178,16 @@ body {
 @keyframes pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(0.85); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-pill .dot {
+    animation: none;
+  }
+
+  * {
+    transition: none !important;
+  }
 }
 
 .dashboard {
@@ -604,13 +630,14 @@ body {
 
 .chart-plot {
   position: relative;
-  height: 96px;
+  height: 118px;
   min-width: 0;
 }
 
 .chart-grid {
   position: absolute;
   inset: 0;
+  z-index: 0;
   pointer-events: none;
   display: flex;
   flex-direction: column;
@@ -668,6 +695,10 @@ body {
   outline: none;
 }
 
+.bar-col:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--cm-focus-ring);
+}
+
 .bar-markers {
   position: absolute;
   top: 2px;
@@ -713,6 +744,115 @@ body {
 .seg-fresh {
   background: var(--cm-fresh);
   width: 100%;
+}
+
+.chart-guides {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.guide-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  pointer-events: none;
+}
+
+.guide-line svg {
+  display: block;
+  width: 100%;
+  height: 3px;
+  overflow: visible;
+}
+
+.guide-pill {
+  appearance: none;
+  position: absolute;
+  right: 2px;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-family: var(--cm-font);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: help;
+  border: 1px solid transparent;
+}
+
+.guide-pill:focus-visible {
+  outline: 2px solid var(--cm-focus-ring);
+  outline-offset: 1px;
+}
+
+.guide-pill.heavy {
+  background: var(--cm-guide-heavy-bg);
+  color: var(--cm-guide-heavy-text);
+  border-color: var(--cm-guide-heavy-border);
+}
+
+.guide-pill.compact {
+  background: var(--cm-guide-compact-bg);
+  color: var(--cm-guide-compact-text);
+  border-color: var(--cm-guide-compact);
+}
+
+.chart-guide-strip {
+  margin-top: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--cm-border);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 10px;
+  align-items: center;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+}
+
+.guide-key {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  font-family: var(--cm-font);
+  font-size: inherit;
+  color: var(--cm-fg);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  cursor: help;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.guide-key:hover {
+  background: color-mix(in srgb, var(--cm-fg) 8%, transparent);
+}
+
+.guide-key:focus-visible {
+  outline: 2px solid var(--cm-focus-ring);
+  outline-offset: 1px;
+}
+
+.dash-sample {
+  width: 16px;
+  height: 2px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.guide-advice {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--cm-fg-muted);
+  line-height: 1.4;
 }
 
 .steps-head-right {
@@ -1053,6 +1193,15 @@ body {
 
   .metric-num {
     font-size: 19px;
+  }
+
+  .guide-pill {
+    font-size: 9.5px;
+    padding: 1px 5px;
+  }
+
+  .chart-guide-strip {
+    gap: 4px 8px;
   }
 }
 
