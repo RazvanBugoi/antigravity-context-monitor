@@ -1056,6 +1056,64 @@ test('scanTranscriptForCompactions handles checkpoint preTokens, quoted browser 
       }),
       true
     );
+    // Same-bucket effort bounce back to identical rawPrev === rawStep (high -> medium -> high) is accepted
+    assert.equal(
+      isGenuineAutoCompaction({
+        preTokens: 480_000,
+        postTokens: 35_000,
+        prevModel: 'gemini-4-neon-high',
+        model: 'gemini-4-neon-high',
+        modelSwitched: true,
+        interveningModels: ['gemini-4-neon-medium'],
+      }),
+      true
+    );
+    // Synthetic modelSwitched: true with rawPrev === rawStep and no interveningModels is rejected
+    assert.equal(
+      isGenuineAutoCompaction({
+        preTokens: 480_000,
+        postTokens: 35_000,
+        prevModel: 'gemini-4-neon-high',
+        model: 'gemini-4-neon-high',
+        modelSwitched: true,
+      }),
+      false
+    );
+
+    const sameBucketBouncePath = join(dir, 'same-bucket-bounce.jsonl');
+    writeFileSync(
+      sameBucketBouncePath,
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 480_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-medium',
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          output_tokens: 80,
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 35_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n'
+    );
+    const sameBucketRes = await scanTranscriptForCompactions(sameBucketBouncePath);
+    assert.equal(sameBucketRes.events.length, 1);
+    assert.deepEqual(sameBucketRes.events[0].interveningModels, ['gemini-4-neon-medium']);
+    assert.equal(sameBucketRes.genuineEvents.length, 1);
+    assert.equal(sameBucketRes.genuineEvents[0].preTokens, 480_000);
 
     const bouncePath = join(dir, 'bounce-back.jsonl');
     writeFileSync(

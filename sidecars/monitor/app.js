@@ -17,9 +17,10 @@
   } = sharedUi;
 
   function fmtDelta(d, compacted) {
-    if (compacted) return `Shrank by ${fmtGuideTokens(Math.abs(d))}`;
-    if (!d) return 'No change';
-    return d > 0 ? `+${fmtGuideTokens(d)} added` : `-${fmtGuideTokens(Math.abs(d))}`;
+    const n = Number(d) || 0;
+    if (compacted) return n < 0 ? `Shrank by ${fmtGuideTokens(Math.abs(n))}` : 'Compacted';
+    if (!n) return 'No change';
+    return n > 0 ? `+${fmtGuideTokens(n)} added` : `-${fmtGuideTokens(Math.abs(n))}`;
   }
 
   function cacheTier(pct) {

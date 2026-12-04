@@ -100,6 +100,45 @@ test('resolveWhyItChanged enforces strict 4-step priority, seams, and steady/Tur
   assert.equal(p1AutoTieBreak.title, 'Why it changed: Chat auto-compacted earlier steps');
   assert.equal(p1AutoTieBreak.body, 'Automatic compaction summarized older turns (322k → 84.2k) to keep the conversation responsive.');
 
+  // Priority 1d: Compacted with non-shrinking delta (postTokens >= preTokens) avoids contradictory "shrank" copy
+  const p1ManualNonShrink = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(4, { totalContext: 10_000 }),
+      makeStep(5, { totalContext: 15_000, delta: 5_000, compacted: true, manualCompact: true }),
+    ],
+  });
+  assert.equal(p1ManualNonShrink.kind, 'manual_compact');
+  assert.equal(
+    p1ManualNonShrink.body,
+    'Chat summarized earlier steps (now 15k) so you can keep going on this task.'
+  );
+
+  const p1AutoNonShrink = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(4, { totalContext: 40_000 }),
+      makeStep(5, { totalContext: 55_000, delta: 15_000, compacted: true, manualCompact: false }),
+    ],
+  });
+  assert.equal(p1AutoNonShrink.kind, 'auto_compact');
+  assert.equal(
+    p1AutoNonShrink.body,
+    'Automatic compaction summarized older turns (now 55k) to keep the conversation responsive.'
+  );
+
+  const p1AutoEqual = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(4, { totalContext: 40_000 }),
+      makeStep(5, { totalContext: 40_000, delta: 0, compacted: true, manualCompact: false }),
+    ],
+  });
+  assert.equal(
+    p1AutoEqual.body,
+    'Automatic compaction summarized older turns (now 40k) to keep the conversation responsive.'
+  );
+
   // Priority 2: Model switch beats cooldown and Priority 4 media/tool triggers, with empty prevModelLabel fallback
   const p2TieBreak = changeNote.resolveWhyItChanged({
     hasData: true,

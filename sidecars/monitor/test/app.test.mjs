@@ -216,6 +216,8 @@ test('pure helpers format values, escape HTML, classify cache tiers, compute nic
     assert.equal(h.fmtSignedExact(-42), '-42');
 
     assert.equal(h.fmtDelta(-50_000, true), 'Shrank by 50k');
+    assert.equal(h.fmtDelta(0, true), 'Compacted');
+    assert.equal(h.fmtDelta(15_000, true), 'Compacted');
     assert.equal(h.fmtDelta(0, false), 'No change');
     assert.equal(h.fmtDelta(4000, false), '+4k added');
     assert.equal(h.fmtDelta(-500, false), '-500');

@@ -29,7 +29,7 @@
   function resolveSpaceDelta(latest) {
     if (!latest) return 'No change';
     const d = Number(latest.delta) || 0;
-    if (latest.compacted) return `Shrank by ${fmtGuideTokens(Math.abs(d))}`;
+    if (latest.compacted) return d < 0 ? `Shrank by ${fmtGuideTokens(Math.abs(d))}` : 'Compacted';
     if (d > 0) return `+${fmtGuideTokens(d)} added`;
     if (d < 0) return `-${fmtGuideTokens(Math.abs(d))}`;
     return 'No change';
@@ -281,10 +281,10 @@
     if (!s || (s.turnNum <= 1 && !s.compacted)) {
       return { text: '', cls: 'step-delta' };
     }
-    if (s.compacted) {
-      return { text: 'Shrank after compact', cls: 'step-delta compact' };
-    }
     const d = Number(s.delta) || 0;
+    if (s.compacted) {
+      return { text: d < 0 ? 'Shrank after compact' : 'Compacted', cls: 'step-delta compact' };
+    }
     if (d > 0) {
       return {
         text: `+${fmtGuideTokens(d)} added`,

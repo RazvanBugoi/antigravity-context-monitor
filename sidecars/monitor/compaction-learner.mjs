@@ -120,13 +120,17 @@ export function isGenuineAutoCompaction(event) {
   const prevKey = normalizeCompactionModelKey(rawPrev);
   const stepKey = normalizeCompactionModelKey(rawStep);
   if (!prevKey || !stepKey || prevKey !== stepKey) return false;
-  if (event.modelSwitched && rawPrev === rawStep) return false;
+  let sawInterveningModel = false;
   if (Array.isArray(event.interveningModels)) {
     for (const rawIntervening of event.interveningModels) {
       const interveningKey = normalizeCompactionModelKey(rawIntervening);
-      if (interveningKey && interveningKey !== stepKey) return false;
+      if (interveningKey) {
+        sawInterveningModel = true;
+        if (interveningKey !== stepKey) return false;
+      }
     }
   }
+  if (!sawInterveningModel && event.modelSwitched && rawPrev === rawStep) return false;
   if (event.manualCompact) return false;
   if (event.browserCheckpoint) return false;
   if (event.isBrowserHelper || event.isHelper) return false;

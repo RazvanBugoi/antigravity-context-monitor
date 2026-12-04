@@ -97,13 +97,16 @@
         : null;
       const preTokens = ev?.preTokens ?? prev.totalContext;
       const postTokens = ev?.postTokens ?? latest.totalContext;
+      const preNum = Number(preTokens);
+      const postNum = Number(postTokens);
+      const shrank = Number.isFinite(preNum) && Number.isFinite(postNum) && postNum < preNum;
       const pre = fmtGuideTokens(preTokens);
       const post = fmtGuideTokens(postTokens);
       const rawDelta = Number(latest.delta);
       const absDelta =
-        Number.isFinite(rawDelta) && rawDelta !== 0
+        Number.isFinite(rawDelta) && rawDelta < 0
           ? Math.abs(rawDelta)
-          : Math.max(0, (Number(preTokens) || 0) - (Number(postTokens) || 0));
+          : Math.max(0, (Number.isFinite(preNum) ? preNum : 0) - (Number.isFinite(postNum) ? postNum : 0));
       const diff = fmtGuideTokens(absDelta);
       const isManual = latest.manualCompact === true || ev?.manualCompact === true;
       if (isManual) {
@@ -111,14 +114,18 @@
           priority: 1,
           kind: 'manual_compact',
           title: 'Why it changed: You ran /compact to shorten earlier steps',
-          body: `Chat size shrank from ${pre} to ${post} (${diff} smaller) so you can keep going on this task.`,
+          body: shrank
+            ? `Chat size shrank from ${pre} to ${post} (${diff} smaller) so you can keep going on this task.`
+            : `Chat summarized earlier steps (now ${post}) so you can keep going on this task.`,
         };
       }
       return {
         priority: 1,
         kind: 'auto_compact',
         title: 'Why it changed: Chat auto-compacted earlier steps',
-        body: `Automatic compaction summarized older turns (${pre} \u2192 ${post}) to keep the conversation responsive.`,
+        body: shrank
+          ? `Automatic compaction summarized older turns (${pre} \u2192 ${post}) to keep the conversation responsive.`
+          : `Automatic compaction summarized older turns (now ${post}) to keep the conversation responsive.`,
       };
     }
 

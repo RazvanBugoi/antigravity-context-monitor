@@ -274,7 +274,7 @@ test('unified summary card renders Chat space, C4 full-window anchor, status tie
     assert.equal(doc.getElementById('space-delta').textContent, 'No change');
     assert.equal(doc.getElementById('ctx-headroom').textContent.includes('~0'), false);
 
-    // >= 80% -> Nearly full (error red) + compacted delta
+    // >= 80% -> Nearly full (error red) + compacted delta (shrinking vs non-shrinking)
     app.render(makeSnapshot({
       contextWindow: 200_000,
       steps: [makeStep(1, { totalContext: 164_000, compacted: true, delta: -80_000 })],
@@ -283,6 +283,28 @@ test('unified summary card renders Chat space, C4 full-window anchor, status tie
     assert.equal(statusPill.className, 'status-pill error');
     assert.equal(ctxBar.className, 'bar-fill error');
     assert.equal(doc.getElementById('space-delta').textContent, 'Shrank by 80k');
+    assert.deepEqual(
+      { ...calmSummary.formatStepDelta({ turnNum: 2, compacted: true, delta: -80_000 }) },
+      { text: 'Shrank after compact', cls: 'step-delta compact' }
+    );
+
+    // Compacted with delta >= 0 avoids contradictory "Shrank" copy
+    app.render(makeSnapshot({
+      contextWindow: 200_000,
+      steps: [
+        makeStep(1, { totalContext: 10_000 }),
+        makeStep(2, { totalContext: 15_000, compacted: true, delta: 5_000 }),
+      ],
+    }));
+    assert.equal(doc.getElementById('space-delta').textContent, 'Compacted');
+    assert.deepEqual(
+      { ...calmSummary.formatStepDelta({ turnNum: 2, compacted: true, delta: 5_000 }) },
+      { text: 'Compacted', cls: 'step-delta compact' }
+    );
+    assert.deepEqual(
+      { ...calmSummary.formatStepDelta({ turnNum: 2, compacted: true, delta: 0 }) },
+      { text: 'Compacted', cls: 'step-delta compact' }
+    );
   } finally {
     app.destroy();
   }
@@ -403,7 +425,7 @@ test('plain-English tooltips render all EXPERIENCE.md triggers and copy cleanly'
       steps: [
         makeStep(1),
         makeStep(2, {
-          delta: 22_000,
+          delta: -22_000,
           compacted: true,
           manualCompact: true,
           modelSwitched: true,
@@ -413,6 +435,9 @@ test('plain-English tooltips render all EXPERIENCE.md triggers and copy cleanly'
           toolsCount: 5,
           tools: ['read_file', 'grep_search', 'run_command'],
           toolReturnsCount: 3,
+        }),
+        makeStep(3, {
+          delta: 22_000,
           incomingBytes: 32_768,
           heavyReturns: [
             { tool: '3 parallel actions', bytes: 20_480, ambiguous: true, candidates: ['read_file', 'grep_search'] },
@@ -491,8 +516,8 @@ test('plain-English tooltips render all EXPERIENCE.md triggers and copy cleanly'
     assert.ok(tip.innerHTML.includes('Reply #2 Actions'));
     assert.ok(tip.innerHTML.includes('(+2 more)'));
 
-    dispatchPointer(doc.querySelector('[data-tt="payload"][data-turn="2"][data-tt-idx="1"]'), 'pointerover', { clientX: 150, clientY: 500 });
-    assert.ok(tip.innerHTML.includes('Reply #2 Large Results'));
+    dispatchPointer(doc.querySelector('[data-tt="payload"][data-turn="3"][data-tt-idx="1"]'), 'pointerover', { clientX: 150, clientY: 500 });
+    assert.ok(tip.innerHTML.includes('Reply #3 Large Results'));
     assert.ok(tip.innerHTML.includes('Candidate actions: read_file, grep_search'));
   } finally {
     app.destroy();
