@@ -36,10 +36,12 @@
   }
 
   function resolveCtxStatus(fillPct, hasLearnedHeadsUp = false) {
-    if (fillPct >= 80) return { label: 'Nearly full', cls: 'error' };
+    const safeFill = Number.isFinite(Number(fillPct)) ? Number(fillPct) : 0;
+    if (safeFill > 100) return { label: 'Over window', cls: 'error' };
+    if (safeFill >= 80) return { label: 'Nearly full', cls: 'error' };
     if (hasLearnedHeadsUp) return { label: 'Getting close to compact', cls: 'warn' };
-    if (fillPct >= 70) return { label: 'Getting full', cls: 'warn' };
-    if (fillPct >= 45) return { label: 'Past halfway', cls: 'ok' };
+    if (safeFill >= 70) return { label: 'Getting full', cls: 'warn' };
+    if (safeFill >= 45) return { label: 'Past halfway', cls: 'ok' };
     return { label: 'Plenty of room', cls: 'ok' };
   }
 
@@ -50,12 +52,18 @@
       throw new TypeError('Cannot render summary card without latest step');
     }
     const $ = (id) => doc.getElementById(id);
-    const rawFill = Math.max(0, Number(snap.fillPct) || 0);
+    const parsedFill = Number(snap.fillPct);
+    const rawFill = Number.isFinite(parsedFill) ? Math.max(0, parsedFill) : 0;
     const fill = Math.min(100, rawFill);
+    const curNum = Number(snap.currentContext);
+    const winNum = Number(snap.contextWindow);
     const overWindow =
-      Number.isFinite(Number(snap.contextWindow)) &&
-      Number(snap.contextWindow) > 0 &&
-      Number(snap.currentContext) > Number(snap.contextWindow);
+      Number.isFinite(curNum) && Number.isFinite(winNum) && winNum > 0 && curNum > winNum;
+    const hasPendingCompaction = Boolean(
+      snap.pendingCompaction &&
+        typeof snap.pendingCompaction === 'object' &&
+        !Array.isArray(snap.pendingCompaction)
+    );
     const hasLearnedHeadsUp =
       typeof hasLearnedHeadsUpArg === 'boolean'
         ? hasLearnedHeadsUpArg
@@ -81,10 +89,13 @@
     if (headroomEl) {
       let headroomHtml = '';
       if (overWindow) {
-        const overBy = Number(snap.currentContext) - Number(snap.contextWindow);
-        headroomHtml = `<strong>Over by ${esc(fmtGuideTokens(overBy))}</strong> · auto-compact likely next`;
-        const compCount = Number(snap.compactions) || 0;
-        if (compCount > 0) {
+        const overBy = curNum - winNum;
+        const overTail = hasPendingCompaction
+          ? 'compacted · updates next reply'
+          : 'auto-compact likely next';
+        headroomHtml = `<strong>Over by ${esc(fmtGuideTokens(overBy))}</strong> · ${overTail}`;
+        const compCount = Number(snap.compactions);
+        if (Number.isFinite(compCount) && compCount > 0) {
           const c = Math.round(compCount);
           headroomHtml += ` · ${c} ${c === 1 ? 'compact' : 'compacts'}`;
         }
@@ -97,8 +108,8 @@
             headroomHtml += ` · ~${est} ${est === 1 ? 'reply' : 'replies'}`;
           }
         }
-        const compCount = Number(snap.compactions) || 0;
-        if (compCount > 0) {
+        const compCount = Number(snap.compactions);
+        if (Number.isFinite(compCount) && compCount > 0) {
           const c = Math.round(compCount);
           headroomHtml += ` · ${c} ${c === 1 ? 'compact' : 'compacts'}`;
         }
@@ -380,17 +391,20 @@
 
   function buildCtxLimitTooltip(snap) {
     if (!snap?.hasData) return '';
+    const winNum = Number(snap.contextWindow);
+    const curNum = Number(snap.currentContext);
     const overWindow =
-      Number(snap.contextWindow) > 0 && Number(snap.currentContext) > Number(snap.contextWindow);
+      Number.isFinite(winNum) && Number.isFinite(curNum) && winNum > 0 && curNum > winNum;
     const rows = [
       `<div class="tt-head"><span>Full model window</span><span>${fmtExact(snap.contextWindow)}</span></div>`,
       `<div class="tt-row"><span class="tt-k">Currently used</span><span class="tt-v">${fmtExact(snap.currentContext)}</span></div>`,
       overWindow
-        ? `<div class="tt-row"><span class="tt-k">Over window by</span><span class="tt-v">+${fmtExact(snap.currentContext - snap.contextWindow)}</span></div>`
+        ? `<div class="tt-row"><span class="tt-k">Over window by</span><span class="tt-v">+${fmtExact(curNum - winNum)}</span></div>`
         : `<div class="tt-row"><span class="tt-k">Space remaining</span><span class="tt-v">${fmtExact(snap.remainingTokens)}</span></div>`,
     ];
-    if (snap.avgStepDelta) {
-      rows.push(`<div class="tt-row"><span class="tt-k">Recent pace</span><span class="tt-v">+${fmtExact(snap.avgStepDelta)}/reply</span></div>`);
+    const pace = Number(snap.avgStepDelta);
+    if (Number.isFinite(pace) && pace > 0) {
+      rows.push(`<div class="tt-row"><span class="tt-k">Recent pace</span><span class="tt-v">+${fmtExact(pace)}/reply</span></div>`);
     }
     rows.push(
       '<div class="tt-note">The top progress bar always stays anchored to the model\'s effective Antigravity window (512k for Gemini models unless 1M is specified).</div>'

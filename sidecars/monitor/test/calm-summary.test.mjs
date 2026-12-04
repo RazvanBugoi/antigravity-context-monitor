@@ -359,9 +359,22 @@ test('Fast memory renders Turn 1, missing createdAt, Claude/OpenAI/Gemini/unknow
     check('gemini', 'gemini-3-pro', 150);
     assert.equal(pillEl.textContent, 'Warm');
     assert.equal(barEl.style.width, '90.0%');
+    check('gemini', 'gemini-3-pro', 299);
+    assert.equal(pillEl.textContent, 'Warm');
+    assert.equal(pillEl.className, 'status-pill ok');
+    check('gemini', 'gemini-3-pro', 300);
+    assert.equal(pillEl.textContent, 'Cooling down');
+    assert.equal(pillEl.className, 'status-pill warn');
     check(undefined, 'gemini-3-pro', 1050);
     assert.equal(pillEl.textContent, 'Cooling down');
     assert.equal(barEl.style.width, '43.0%');
+    check('gemini', 'gemini-3-pro', 1799);
+    assert.equal(pillEl.textContent, 'Cooling down');
+    assert.equal(pillEl.className, 'status-pill warn');
+    check('gemini', 'gemini-3-pro', 1800);
+    assert.equal(pillEl.textContent, 'Cooled off');
+    assert.equal(pillEl.className, 'status-pill cold');
+    assert.equal(barEl.style.width, '0%');
     check('gemini', 'gemini-3-pro', 2000);
     assert.equal(pillEl.textContent, 'Cooled off');
     assert.equal(barEl.style.width, '0%');
@@ -563,7 +576,7 @@ test('DESIGN.md tokens & responsive @container pane rules hold with zero color-m
 });
 
 test('summary card handles >100% single-step window overshoot cleanly with clamped bar and honest copy', () => {
-  const { app, dom } = setupSummary();
+  const { app, calmSummary, dom } = setupSummary();
   try {
     const doc = dom.document;
     const tip = doc.getElementById('cm-tooltip');
@@ -581,15 +594,72 @@ test('summary card handles >100% single-step window overshoot cleanly with clamp
 
     assert.equal(doc.getElementById('ctx-bar').style.width, '100%');
     assert.equal(doc.getElementById('ctx-bar').className, 'bar-fill error');
-    assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Nearly full');
+    assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Over window');
+    assert.equal(doc.getElementById('ctx-status-pill').className, 'status-pill error');
     assert.equal(doc.getElementById('ctx-window-pct').textContent, '115.6% of window');
     assert.ok(doc.getElementById('ctx-headroom').textContent.includes('Over by 80k'));
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('auto-compact likely next'));
     assert.ok(doc.getElementById('ctx-headroom').textContent.includes('1 compact'));
 
     dispatchPointer(doc.getElementById('ctx-limit'), 'pointerover', { clientX: 120, clientY: 90 });
     assert.equal(tip.classList.contains('hidden'), false);
     assert.ok(tip.innerHTML.includes('Over window by'));
     assert.ok(tip.innerHTML.includes('+80,000'));
+
+    // Exact status boundaries & non-finite guard
+    assert.deepEqual({ ...calmSummary.resolveCtxStatus(100) }, { label: 'Nearly full', cls: 'error' });
+    assert.deepEqual({ ...calmSummary.resolveCtxStatus(100.1) }, { label: 'Over window', cls: 'error' });
+    assert.deepEqual({ ...calmSummary.resolveCtxStatus(Infinity) }, { label: 'Plenty of room', cls: 'ok' });
+
+    // Overshoot + active pendingCompaction switches headroom copy to compacted · updates next reply
+    app.render(makeSnapshot({
+      model: 'gemini-4-neon-high',
+      modelLabel: 'Gemini 4 Neon High',
+      modelFamily: 'gemini',
+      contextWindow: 512_000,
+      currentContext: 592_000,
+      remainingTokens: 0,
+      fillPct: 115.6,
+      pendingCompaction: { preTokens: 592_000, summaryTokens: 5_000, manualCompact: false },
+      steps: [makeStep(1, { totalContext: 592_000, model: 'gemini-4-neon-high' })],
+    }));
+    assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Over window');
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('Over by 80k'));
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('compacted · updates next reply'));
+
+    // Array pendingCompaction is treated as inactive
+    app.render(makeSnapshot({
+      model: 'gemini-4-neon-high',
+      modelLabel: 'Gemini 4 Neon High',
+      modelFamily: 'gemini',
+      contextWindow: 512_000,
+      currentContext: 592_000,
+      remainingTokens: 0,
+      fillPct: 115.6,
+      pendingCompaction: [],
+      steps: [makeStep(1, { totalContext: 592_000, model: 'gemini-4-neon-high' })],
+    }));
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('auto-compact likely next'));
+
+    // Non-finite fillPct / currentContext / avgStepDelta never leak Infinity or NaN
+    const infSnap = makeSnapshot({
+      model: 'gemini-4-neon-high',
+      contextWindow: 512_000,
+      currentContext: Infinity,
+      remainingTokens: 0,
+      fillPct: Infinity,
+      avgStepDelta: Infinity,
+      steps: [makeStep(1, { totalContext: 50_000, model: 'gemini-4-neon-high' })],
+    });
+    app.render(infSnap);
+    assert.equal(doc.getElementById('ctx-window-pct').textContent, '0.0% of window');
+    assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Plenty of room');
+    assert.equal(doc.getElementById('ctx-headroom').textContent.includes('Infinity'), false);
+    const ttHtml = calmSummary.buildCtxLimitTooltip(infSnap);
+    assert.equal(ttHtml.includes('Infinity'), false);
+    assert.equal(ttHtml.includes('NaN'), false);
+    assert.equal(ttHtml.includes('Over window by'), false);
+    assert.equal(ttHtml.includes('Recent pace'), false);
   } finally {
     app.destroy();
   }

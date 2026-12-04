@@ -34,8 +34,9 @@ const TRUNCATION_RE = /^The tool['’]?s output was truncated\b/i;
 const PREVIEW_HEADER_RE = /(?:^|\r?\n)Here is a preview[^\r\n]*:\s*(?:\r?\n|$)/i;
 const COMPACT_COMMAND_RE = /^\/compact(?:\s|$|<)/i;
 const COMPACT_SLASH_DESC_RE = /\/compact\s+is\s+a\s+\[Slash Command\]/i;
-const BROWSER_CHECKPOINT_RE = /Browser Session Checkpoint/i;
-const COMPACTION_CHECKPOINT_RE = /resuming from a compaction/i;
+const BROWSER_CHECKPOINT_RE = /^\s*(?:#+\s*)?Browser Session Checkpoint\b/i;
+const COMPACTION_CHECKPOINT_RE = /^\s*(?:#+\s*)?resuming from a compaction\b/i;
+const ONE_MILLION_TOKEN_RE = /(?:^|[-_/\s[(])1m(?=$|[-_/\s\])])/i;
 
 const DEFAULT_FS_OPS = {
   statSync,
@@ -84,7 +85,7 @@ export function inferModelMeta(model) {
   if (!m) return { contextWindow: 1_000_000, family: 'unknown', inferred: true };
   if (m.includes('claude')) {
     return {
-      contextWindow: m.includes('1m') ? 1_000_000 : 200_000,
+      contextWindow: ONE_MILLION_TOKEN_RE.test(m) ? 1_000_000 : 200_000,
       family: 'claude',
       inferred: true,
     };
@@ -103,7 +104,7 @@ export function inferModelMeta(model) {
   }
   if (m.includes('gemini')) {
     return {
-      contextWindow: m.includes('1m') ? 1_000_000 : 512_000,
+      contextWindow: ONE_MILLION_TOKEN_RE.test(m) ? 1_000_000 : 512_000,
       family: 'gemini',
       inferred: true,
     };
@@ -130,7 +131,8 @@ export function formatModelName(model) {
   return String(model)
     .split('-')
     .map((part) => {
-      if (/^\d+(\.\d+)?$/.test(part)) return part;
+      if (/^\d+(?:\.\d+)?$/.test(part)) return part;
+      if (/^\d+(?:\.\d+)?[kmb]$/i.test(part)) return part.toUpperCase();
       const lower = part.toLowerCase();
       if (lower === 'xhigh') return 'X-High';
       if (lower === 'agy') return 'AGY';
@@ -452,11 +454,10 @@ export function isBrowserCheckpointRecord(obj) {
  */
 export function isCompactionCheckpointRecord(obj) {
   if (typeof obj === 'string') {
-    return COMPACTION_CHECKPOINT_RE.test(obj) && !BROWSER_CHECKPOINT_RE.test(obj);
+    return COMPACTION_CHECKPOINT_RE.test(obj);
   }
   if (!obj || typeof obj !== 'object') return false;
   if (obj.type && obj.type !== 'CHECKPOINT') return false;
-  if (isBrowserCheckpointRecord(obj)) return false;
   for (const field of [obj.content, obj.title, obj.summary, obj.message]) {
     if (typeof field === 'string' && COMPACTION_CHECKPOINT_RE.test(field)) {
       return true;
@@ -522,19 +523,35 @@ export function advancePlannerCompactionState(state, obj) {
   if (stepModel) state.latestModel = stepModel;
 
   const hasContext = totalContext > 0;
-  const preTokens = state.prevTotalContext || 0;
+  const prevTotalContext = state.prevTotalContext || 0;
+  const hasPendingCompaction = Boolean(
+    state.pendingCompaction &&
+      typeof state.pendingCompaction === 'object' &&
+      !Array.isArray(state.pendingCompaction)
+  );
+  const pendingPre = hasPendingCompaction ? Number(state.pendingCompaction.preTokens) : 0;
+  const effectivePendingPre = Number.isFinite(pendingPre) && pendingPre > 0 ? pendingPre : 0;
+  const preTokens = Math.max(prevTotalContext, effectivePendingPre);
   const preModel = state.prevContextModel ?? prevModel;
-  const delta = hasContext ? (preTokens > 0 ? totalContext - preTokens : totalContext) : 0;
-  const compacted = hasContext && isCompactionDrop(preTokens, totalContext);
+  const delta = hasContext
+    ? prevTotalContext > 0
+      ? totalContext - prevTotalContext
+      : totalContext
+    : 0;
+  const compacted = hasContext && (hasPendingCompaction || isCompactionDrop(preTokens, totalContext));
   const manualCompact = Boolean(
-    compacted && (state.pendingManualCompact || state.pendingCompaction?.manualCompact)
+    compacted &&
+      (state.pendingManualCompact || (hasPendingCompaction && state.pendingCompaction.manualCompact))
   );
   const browserCheckpoint = Boolean(compacted && state.pendingBrowserCheckpoint);
-  const checkpointConfirmed = Boolean(compacted && state.pendingCompaction);
+  const checkpointConfirmed = Boolean(compacted && hasPendingCompaction);
   const summaryTokens =
-    checkpointConfirmed && Number.isFinite(state.pendingCompaction?.summaryTokens)
+    checkpointConfirmed && Number.isFinite(state.pendingCompaction.summaryTokens)
       ? state.pendingCompaction.summaryTokens
       : 0;
+  const interveningModels = Array.isArray(state.interveningModels)
+    ? state.interveningModels.slice()
+    : [];
 
   const event = compacted
     ? {
@@ -547,6 +564,7 @@ export function advancePlannerCompactionState(state, obj) {
         browserCheckpoint,
         ...(checkpointConfirmed ? { checkpointConfirmed: true } : {}),
         ...(summaryTokens > 0 ? { summaryTokens } : {}),
+        ...(interveningModels.length > 0 ? { interveningModels } : {}),
       }
     : null;
 
@@ -556,6 +574,12 @@ export function advancePlannerCompactionState(state, obj) {
     state.pendingManualCompact = false;
     state.pendingBrowserCheckpoint = false;
     state.pendingCompaction = null;
+    state.interveningModels = [];
+  } else if (stepModel) {
+    if (!Array.isArray(state.interveningModels)) state.interveningModels = [];
+    if (!state.interveningModels.includes(stepModel)) {
+      state.interveningModels.push(stepModel);
+    }
   }
 
   return {
@@ -600,6 +624,7 @@ function createParserState() {
     pendingManualCompact: false,
     pendingBrowserCheckpoint: false,
     pendingCompaction: null,
+    interveningModels: [],
     isBrowserHelper: false,
     compactionEvents: [],
   };
@@ -711,10 +736,7 @@ function processLine(state, line) {
   }
 
   if (obj.type === 'CHECKPOINT') {
-    if (isBrowserCheckpointRecord(obj)) {
-      state.pendingBrowserCheckpoint = true;
-      state.isBrowserHelper = true;
-    } else if (isCompactionCheckpointRecord(obj)) {
+    if (isCompactionCheckpointRecord(obj)) {
       const cpFresh = Number(obj.input_tokens);
       const cpCached = Number(obj.cache_read_tokens);
       const cpOut = Number(obj.output_tokens);
@@ -727,6 +749,9 @@ function processLine(state, line) {
         summaryTokens: Number.isFinite(cpOut) && cpOut > 0 ? cpOut : 0,
         manualCompact: Boolean(state.pendingManualCompact),
       };
+    } else if (isBrowserCheckpointRecord(obj)) {
+      state.pendingBrowserCheckpoint = true;
+      state.isBrowserHelper = true;
     }
     return;
   }

@@ -51,7 +51,11 @@
     }
 
     // Priority 0: Compaction checkpoint completed, waiting for next reply
-    if (snap.pendingCompaction && typeof snap.pendingCompaction === 'object') {
+    if (
+      snap.pendingCompaction &&
+      typeof snap.pendingCompaction === 'object' &&
+      !Array.isArray(snap.pendingCompaction)
+    ) {
       const pc = snap.pendingCompaction;
       const preNum = Number(pc.preTokens);
       const sumNum = Number(pc.summaryTokens);
@@ -66,6 +70,8 @@
         body = `Summarized ${fmtGuideTokens(preNum)} into a ~${fmtGuideTokens(sumNum)} checkpoint. Chat space will drop on your next reply.`;
       } else if (hasPre) {
         body = `Summarized ${fmtGuideTokens(preNum)} into a fresh checkpoint. Chat space will drop on your next reply.`;
+      } else if (hasSum) {
+        body = `Conversation summarized into a ~${fmtGuideTokens(sumNum)} checkpoint. Chat space will drop on your next reply.`;
       } else {
         body = 'Conversation summarized into a fresh checkpoint. Chat space will drop on your next reply.';
       }
@@ -122,7 +128,10 @@
         latest.modelLabel || snap.modelLabel || latest.model || snap.model || 'another model';
       const prevLabel =
         typeof latest.prevModelLabel === 'string' ? latest.prevModelLabel.trim() : '';
-      const switchHit = latest.cacheHitPct == null ? NaN : Number(latest.cacheHitPct);
+      const rawSwitchHit = latest.cacheHitPct == null ? NaN : Number(latest.cacheHitPct);
+      const switchHit = Number.isFinite(rawSwitchHit)
+        ? Math.min(100, Math.max(0, rawSwitchHit))
+        : NaN;
       const stayedWarm = Number.isFinite(switchHit) && switchHit >= 50;
       const cacheSentence = stayedWarm
         ? `Fast memory stayed warm (${Math.round(switchHit)}% reused).`

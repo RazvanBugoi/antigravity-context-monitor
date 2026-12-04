@@ -13,6 +13,13 @@
   function isLearnedHeadsUpActive(snap) {
     const guide = snap?.compactionGuide;
     if (!snap?.hasData || !guide || typeof guide !== 'object') return false;
+    if (
+      snap.pendingCompaction &&
+      typeof snap.pendingCompaction === 'object' &&
+      !Array.isArray(snap.pendingCompaction)
+    ) {
+      return false;
+    }
     const sampleCount = Number(guide.sampleCount);
     const observed = Number(guide.observedCompactTokens);
     const heavyAt = Number(guide.heavyAt);

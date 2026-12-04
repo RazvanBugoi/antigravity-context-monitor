@@ -1182,11 +1182,11 @@ test('distinct guide IDs keep focus & tooltip steady across live polls, dismiss 
             return {
               ...makeSnapshot({
                 contextWindow: 1_000_000,
-                steps: [makeStep(11, { totalContext: 112_000 })],
+                steps: [makeStep(11, { totalContext: 200_000 })],
                 compactionGuide: {
                   observedCompactTokens: null,
                   sampleCount: 0,
-                  heavyAt: 160_000,
+                  heavyAt: 360_000,
                   heavyBasis: 'starter_default',
                   scanState: 'scanning',
                 },
@@ -1255,6 +1255,8 @@ test('distinct guide IDs keep focus & tooltip steady across live polls, dismiss 
     const pillHeavy = doc.getElementById('guide-pill-heavy');
 
     // Focus #guide-key-heavy during cold scan -> shares data-tt="guide-heavy" with #guide-pill-heavy
+    assert.equal(keyHeavy.classList.contains('hidden'), false);
+    assert.equal(doc.getElementById('guide-line-heavy').classList.contains('hidden'), false);
     keyHeavy.focus();
     assert.equal(doc.activeElement, keyHeavy);
     assert.equal(tip.classList.contains('hidden'), false);
@@ -1947,5 +1949,50 @@ test('Phase 3 lifecycle & defensive guards: post-switch render error consistency
     assert.equal(docSwitch.getElementById('live-text').textContent, 'Reconnecting');
   } finally {
     appSwitch.destroy();
+  }
+});
+
+test('active pendingCompaction suppresses heads-up banner and shows overshoot pending subtitle while array is inactive', () => {
+  const { app, dom } = setupApp();
+  try {
+    const doc = dom.document;
+    const baseOver = makeSnapshot({
+      model: 'gemini-4-neon-high',
+      modelLabel: 'Gemini 4 Neon High',
+      modelFamily: 'gemini',
+      contextWindow: 512_000,
+      currentContext: 540_000,
+      remainingTokens: 0,
+      fillPct: 105.5,
+      compactionGuide: {
+        observedCompactTokens: 480_000,
+        sampleCount: 3,
+        heavyAt: 360_000,
+        heavyBasis: 'learned',
+        scanState: 'ready',
+      },
+      steps: [makeStep(1, { totalContext: 540_000, model: 'gemini-4-neon-high' })],
+    });
+
+    // Active plain-object pendingCompaction suppresses heads-up banner and updates overshoot headroom copy
+    app.render({
+      ...baseOver,
+      pendingCompaction: { preTokens: 540_000, summaryTokens: 5_200, manualCompact: false },
+    });
+    assert.equal(doc.getElementById('heads-up-banner').classList.contains('hidden'), true);
+    assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Over window');
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('compacted · updates next reply'));
+    assert.equal(doc.getElementById('change-note').classList.contains('hidden'), false);
+
+    // Array pendingCompaction is treated as inactive -> heads-up banner stays visible and normal overshoot copy applies
+    app.render({
+      ...baseOver,
+      pendingCompaction: [],
+    });
+    assert.equal(doc.getElementById('heads-up-banner').classList.contains('hidden'), false);
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('auto-compact likely next'));
+    assert.equal(doc.getElementById('change-note').classList.contains('hidden'), true);
+  } finally {
+    app.destroy();
   }
 });

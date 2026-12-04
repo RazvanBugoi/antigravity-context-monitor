@@ -26,12 +26,29 @@ test('heads-up enforces C3 learned-only gating across null, scanning, unlearned,
     { hasData: true, currentContext: 250_000, compactionGuide: { observedCompactTokens: 320_000, sampleCount: 2, heavyAt: 0, scanState: 'ready' } },
     { hasData: true, currentContext: 239_999, compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, scanState: 'ready' } },
     { hasData: true, currentContext: NaN, compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, scanState: 'ready' } },
+    {
+      hasData: true,
+      currentContext: 300_000,
+      pendingCompaction: { preTokens: 300_000, summaryTokens: 5_000, manualCompact: false },
+      compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, scanState: 'ready' },
+    },
   ];
 
   for (const snap of inactiveCases) {
     assert.equal(headsUp.isLearnedHeadsUpActive(snap), false);
     assert.equal(headsUp.resolveHeadsUpState(snap).active, false);
   }
+
+  // Array pendingCompaction is treated as inactive so heads-up remains active
+  assert.equal(
+    headsUp.isLearnedHeadsUpActive({
+      hasData: true,
+      currentContext: 300_000,
+      pendingCompaction: [],
+      compactionGuide: { observedCompactTokens: 320_000, sampleCount: 3, heavyAt: 240_000, scanState: 'ready' },
+    }),
+    true
+  );
 });
 
 test('heads-up differentiates 1-chat vs 2+-chat honest copy and renders/clears without stealing focus', () => {

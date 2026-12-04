@@ -672,7 +672,12 @@ test('normalizeCompactionModelKey pools thinking-effort variants while isolating
   assert.equal(normalizeCompactionModelKey('gemini-4-neon-medium'), 'gemini-4-neon');
   assert.equal(normalizeCompactionModelKey('gemini-4-hydrogen-tiered-high'), 'gemini-4-hydrogen');
   assert.equal(normalizeCompactionModelKey('gemini-4-neon-1m'), 'gemini-4-neon-1m');
+  assert.equal(normalizeCompactionModelKey('gemini-4-neon-high-1m'), 'gemini-4-neon-1m');
+  assert.equal(normalizeCompactionModelKey('gemini-4-neon-tiered-high-1m'), 'gemini-4-neon-1m');
+  assert.equal(normalizeCompactionModelKey('gemini-4-neon-1m-xhigh'), 'gemini-4-neon-1m');
   assert.equal(normalizeCompactionModelKey('claude-opus-4-6-thinking'), 'claude-opus-4-6-thinking');
+  assert.equal(normalizeCompactionModelKey('claude-opus-4-6-high-thinking'), 'claude-opus-4-6-thinking');
+  assert.equal(normalizeCompactionModelKey('claude-opus-4-6-high-thinking-1m'), 'claude-opus-4-6-thinking-1m');
   assert.equal(
     isCompactionCheckpointRecord({ type: 'CHECKPOINT', content: '# Resuming from a compaction\nSummary' }),
     true
@@ -942,6 +947,203 @@ test('runStartupScan skips EACCES/EPERM brain roots, ignores prefix-truncated ma
         // Ignore cleanup errors.
       }
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('scanTranscriptForCompactions handles checkpoint preTokens, quoted browser headings, bounce-back rejection, and 16 MB default cap', async () => {
+  const dir = makeTempDir();
+  try {
+    // 1. Quoted browser heading in compaction CHECKPOINT + checkpoint preTokens > prevTotalContext + summaryTokens
+    const cpPath = join(dir, 'cp-pre-and-quoted.jsonl');
+    writeFileSync(
+      cpPath,
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 460_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+        {
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          input_tokens: 40_000,
+          cache_read_tokens: 460_000,
+          output_tokens: 5_200,
+          content: '# Resuming from a compaction\n\nQuoted:\n# Browser Session Checkpoint',
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 35_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n'
+    );
+    const cpRes = await scanTranscriptForCompactions(cpPath);
+    assert.equal(cpRes.isBrowserHelper, false);
+    assert.equal(cpRes.events.length, 1);
+    assert.equal(cpRes.genuineEvents.length, 1);
+    assert.equal(cpRes.genuineEvents[0].preTokens, 500_000);
+    assert.equal(cpRes.genuineEvents[0].postTokens, 35_000);
+    assert.equal(cpRes.genuineEvents[0].checkpointConfirmed, true);
+    assert.equal(cpRes.genuineEvents[0].summaryTokens, 5_200);
+
+    // 2. Confirmed CHECKPOINT below drop ratio emits event with compacted/checkpointConfirmed,
+    //    but isGenuineAutoCompaction still rejects it via isCompactionDrop
+    const nonDropPath = join(dir, 'non-drop-cp.jsonl');
+    writeFileSync(
+      nonDropPath,
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 200_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+        {
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          input_tokens: 210_000,
+          cache_read_tokens: 0,
+          output_tokens: 4_000,
+          content: '# Resuming from a compaction\nSmall shrink',
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 185_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n'
+    );
+    const nonDropRes = await scanTranscriptForCompactions(nonDropPath);
+    assert.equal(nonDropRes.events.length, 1);
+    assert.equal(nonDropRes.events[0].checkpointConfirmed, true);
+    assert.equal(nonDropRes.events[0].preTokens, 210_000);
+    assert.deepEqual(nonDropRes.genuineEvents, []);
+
+    // 3. Bounce-back guard: neon-high -> claude-opus-4 (output-only) -> neon-xhigh rejected;
+    //    same-family neon-high -> neon-medium (output-only) -> neon-xhigh accepted
+    assert.equal(
+      isGenuineAutoCompaction({
+        preTokens: 480_000,
+        postTokens: 35_000,
+        prevModel: 'gemini-4-neon-high',
+        model: 'gemini-4-neon-xhigh',
+        modelSwitched: true,
+        interveningModels: ['claude-opus-4'],
+      }),
+      false
+    );
+    assert.equal(
+      isGenuineAutoCompaction({
+        preTokens: 480_000,
+        postTokens: 35_000,
+        prevModel: 'gemini-4-neon-high',
+        model: 'gemini-4-neon-xhigh',
+        modelSwitched: true,
+        interveningModels: ['gemini-4-neon-medium'],
+      }),
+      true
+    );
+
+    const bouncePath = join(dir, 'bounce-back.jsonl');
+    writeFileSync(
+      bouncePath,
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 480_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'claude-opus-4',
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          output_tokens: 80,
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 35_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n'
+    );
+    const bounceRes = await scanTranscriptForCompactions(bouncePath);
+    assert.equal(bounceRes.events.length, 1);
+    assert.deepEqual(bounceRes.events[0].interveningModels, ['claude-opus-4']);
+    assert.deepEqual(bounceRes.genuineEvents, []);
+
+    // 4. Default maxFileBytes raised to 16 MB: 5 MB virtual file scanned, 17 MB skippedOversized
+    const virtualPayload = Buffer.from(
+      [
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 490_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 35_000,
+          cache_read_tokens: 0,
+          output_tokens: 50,
+        }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const makeMockFs = (reportedSize) => ({
+      open: async () => ({
+        stat: async () => ({ isFile: () => true, isDirectory: () => false, size: reportedSize }),
+        read: async (buf, offset, length, position) => {
+          if (position >= virtualPayload.length) {
+            // Return remaining padding as newlines so offset reaches reportedSize cleanly
+            const rem = Math.min(length, reportedSize - position);
+            if (rem <= 0) return { bytesRead: 0, buffer: buf };
+            buf.fill(0x0a, offset, offset + rem);
+            return { bytesRead: rem, buffer: buf };
+          }
+          const copyLen = Math.min(length, virtualPayload.length - position);
+          virtualPayload.copy(buf, offset, position, position + copyLen);
+          return { bytesRead: copyLen, buffer: buf };
+        },
+        close: async () => {},
+      }),
+    });
+
+    const fiveMbRes = await scanTranscriptForCompactions('/virtual/5mb.jsonl', {
+      fsPromises: makeMockFs(5 * 1024 * 1024),
+    });
+    assert.equal(fiveMbRes.skippedOversized, undefined);
+    assert.equal(fiveMbRes.truncated, false);
+    assert.equal(fiveMbRes.genuineEvents.length, 1);
+    assert.equal(fiveMbRes.genuineEvents[0].preTokens, 490_000);
+
+    const seventeenMbRes = await scanTranscriptForCompactions('/virtual/17mb.jsonl', {
+      fsPromises: makeMockFs(17 * 1024 * 1024),
+    });
+    assert.equal(seventeenMbRes.skippedOversized, true);
+    assert.deepEqual(seventeenMbRes.genuineEvents, []);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

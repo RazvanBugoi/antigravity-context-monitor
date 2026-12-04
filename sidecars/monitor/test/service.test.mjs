@@ -1031,3 +1031,90 @@ test('handleContext covers EACCES sibling brain root, markHelpers eviction, live
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('handleContext invalidates ETag for pendingCompaction checkpoints and preserves privacy/precedence', async () => {
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    const convId = '56780000-0000-0000-0000-000000000001';
+    const logsDir = join(appData, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    const transcriptPath = join(logsDir, 'transcript.jsonl');
+    writeFileSync(
+      transcriptPath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 1,
+        model: 'gemini-4-neon-high',
+        input_tokens: 10_000,
+        cache_read_tokens: 470_000,
+        output_tokens: 200,
+      }) + '\n'
+    );
+
+    const svc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      getTitle: () => 'Pending Compaction ETag',
+    });
+    await svc.whenScanReady();
+
+    const snap1 = svc.handleContext({ conversationId: convId });
+    assert.equal(snap1.pendingCompaction, null);
+    assert.equal(snap1.compactionEvents, undefined);
+    assert.equal(snap1.isBrowserHelper, undefined);
+
+    // Steady poll returns unchanged: true
+    assert.deepEqual(svc.handleContext({ conversationId: convId, etag: snap1.etag }), {
+      unchanged: true,
+      etag: snap1.etag,
+    });
+
+    // Append compaction CHECKPOINT quoting a browser checkpoint heading -> invalidates ETag, exposes pendingCompaction
+    appendFileSync(
+      transcriptPath,
+      JSON.stringify({
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        created_at: '2026-12-04T09:10:00Z',
+        input_tokens: 5_000,
+        cache_read_tokens: 495_000,
+        output_tokens: 5_500,
+        content: '# Resuming from a compaction\n\nQuoted:\n# Browser Session Checkpoint',
+      }) + '\n'
+    );
+    const snap2 = svc.handleContext({ conversationId: convId, etag: snap1.etag });
+    assert.equal(snap2.unchanged, undefined);
+    assert.notEqual(snap2.etag, snap1.etag);
+    assert.equal(snap2.compactionEvents, undefined);
+    assert.equal(snap2.isBrowserHelper, undefined);
+    assert.deepEqual(snap2.pendingCompaction, {
+      createdAt: '2026-12-04T09:10:00Z',
+      preTokens: 500_000,
+      summaryTokens: 5_500,
+      manualCompact: false,
+    });
+
+    // Next PLANNER_RESPONSE invalidates ETag, clears pendingCompaction, and learns 500k (from checkpoint preTokens)
+    appendFileSync(
+      transcriptPath,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 3,
+        model: 'gemini-4-neon-high',
+        input_tokens: 35_000,
+        cache_read_tokens: 0,
+        output_tokens: 200,
+      }) + '\n'
+    );
+    const snap3 = svc.handleContext({ conversationId: convId, etag: snap2.etag });
+    assert.equal(snap3.unchanged, undefined);
+    assert.notEqual(snap3.etag, snap2.etag);
+    assert.equal(snap3.pendingCompaction, null);
+    assert.equal(snap3.compactionEvents, undefined);
+    assert.equal(snap3.compactionGuide.sampleCount, 1);
+    assert.equal(snap3.compactionGuide.observedCompactTokens, 500_000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

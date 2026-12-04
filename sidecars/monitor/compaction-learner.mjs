@@ -24,12 +24,13 @@ export { isBrowserCheckpointRecord, isCompactionCheckpointRecord, isManualCompac
 
 const DEFAULT_HEAVY_AT = 360_000;
 const DEFAULT_MAX_FILES = 500;
-const DEFAULT_MAX_FILE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_FILE_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES = 96 * 1024 * 1024;
 const DEFAULT_MAX_BRAIN_DIRS = 4000;
 const READ_CHUNK_BYTES = 64 * 1024;
 const EFFORT_SUFFIX_RE =
   /(?:-(?:tiered|effort))?-(?:xhigh|extra[-_]?high|high|medium|low|minimal)$/;
+const PRESERVED_CAPABILITY_SUFFIX_RE = /-(?:1m|thinking)$/;
 
 function toFiniteNumber(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -58,12 +59,22 @@ function normalizeModelKey(model) {
 export function normalizeCompactionModelKey(model) {
   let key = normalizeModelKey(model);
   if (!key) return '';
+  const preservedTags = [];
   let prev = '';
   while (key !== prev) {
     prev = key;
-    key = key.replace(EFFORT_SUFFIX_RE, '');
+    const strippedEffort = key.replace(EFFORT_SUFFIX_RE, '');
+    if (strippedEffort !== key) {
+      key = strippedEffort;
+      continue;
+    }
+    const capMatch = key.match(PRESERVED_CAPABILITY_SUFFIX_RE);
+    if (capMatch) {
+      preservedTags.unshift(capMatch[0]);
+      key = key.slice(0, -capMatch[0].length);
+    }
   }
-  return key;
+  return preservedTags.length > 0 ? `${key}${preservedTags.join('')}` : key;
 }
 
 function normalizeConvId(convId) {
@@ -110,6 +121,12 @@ export function isGenuineAutoCompaction(event) {
   const stepKey = normalizeCompactionModelKey(rawStep);
   if (!prevKey || !stepKey || prevKey !== stepKey) return false;
   if (event.modelSwitched && rawPrev === rawStep) return false;
+  if (Array.isArray(event.interveningModels)) {
+    for (const rawIntervening of event.interveningModels) {
+      const interveningKey = normalizeCompactionModelKey(rawIntervening);
+      if (interveningKey && interveningKey !== stepKey) return false;
+    }
+  }
   if (event.manualCompact) return false;
   if (event.browserCheckpoint) return false;
   if (event.isBrowserHelper || event.isHelper) return false;
@@ -218,6 +235,7 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
     pendingManualCompact: false,
     pendingBrowserCheckpoint: false,
     pendingCompaction: null,
+    interveningModels: [],
   };
   let isBrowserHelper = false;
   const events = [];
@@ -238,15 +256,21 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
     }
 
     if (obj.type === 'CHECKPOINT') {
-      if (isBrowserCheckpointRecord(obj)) {
-        state.pendingBrowserCheckpoint = true;
-        isBrowserHelper = true;
-      } else if (isCompactionCheckpointRecord(obj)) {
+      if (isCompactionCheckpointRecord(obj)) {
+        const cpFresh = Number(obj.input_tokens);
+        const cpCached = Number(obj.cache_read_tokens);
         const cpOut = Number(obj.output_tokens);
+        const cpPre =
+          (Number.isFinite(cpFresh) && cpFresh > 0 ? cpFresh : 0) +
+          (Number.isFinite(cpCached) && cpCached > 0 ? cpCached : 0);
         state.pendingCompaction = {
+          preTokens: cpPre > 0 ? cpPre : state.prevTotalContext || 0,
           manualCompact: Boolean(state.pendingManualCompact),
           summaryTokens: Number.isFinite(cpOut) && cpOut > 0 ? cpOut : 0,
         };
+      } else if (isBrowserCheckpointRecord(obj)) {
+        state.pendingBrowserCheckpoint = true;
+        isBrowserHelper = true;
       }
       return;
     }

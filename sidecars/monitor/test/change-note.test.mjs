@@ -149,6 +149,55 @@ test('resolveWhyItChanged enforces strict 4-step priority, seams, and steady/Tur
     'Changed models from Gemini 4 Hydrogen X-High. Fast memory stayed warm (88% reused).'
   );
 
+  // Switch cacheHitPct boundary: 49.9 (cold), 50 (warm), 150 (clamped to 100%), Infinity (cold)
+  const p2BoundaryCold = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(1),
+      makeStep(2, { modelLabel: 'Gemini 4 Neon High', modelSwitched: true, prevModelLabel: 'Claude Opus 4', cacheHitPct: 49.9 }),
+    ],
+  });
+  assert.equal(
+    p2BoundaryCold.body,
+    'Changed models from Claude Opus 4. Fast memory resets for one reply before warming back up.'
+  );
+
+  const p2BoundaryWarm = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(1),
+      makeStep(2, { modelLabel: 'Gemini 4 Neon High', modelSwitched: true, prevModelLabel: 'Claude Opus 4', cacheHitPct: 50 }),
+    ],
+  });
+  assert.equal(
+    p2BoundaryWarm.body,
+    'Changed models from Claude Opus 4. Fast memory stayed warm (50% reused).'
+  );
+
+  const p2Over100Clamped = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(1),
+      makeStep(2, { modelLabel: 'Gemini 4 Neon High', modelSwitched: true, prevModelLabel: 'Claude Opus 4', cacheHitPct: 150 }),
+    ],
+  });
+  assert.equal(
+    p2Over100Clamped.body,
+    'Changed models from Claude Opus 4. Fast memory stayed warm (100% reused).'
+  );
+
+  const p2InfinityCold = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(1),
+      makeStep(2, { modelLabel: 'Gemini 4 Neon High', modelSwitched: true, prevModelLabel: 'Claude Opus 4', cacheHitPct: Infinity }),
+    ],
+  });
+  assert.equal(
+    p2InfinityCold.body,
+    'Changed models from Claude Opus 4. Fast memory resets for one reply before warming back up.'
+  );
+
   // Priority 0: Pending compaction checkpoint before next reply arrives (even on Turn 1)
   const p0Manual = changeNote.resolveWhyItChanged({
     hasData: true,
@@ -172,6 +221,37 @@ test('resolveWhyItChanged enforces strict 4-step priority, seams, and steady/Tur
   assert.equal(
     p0Auto.body,
     'Summarized 514.6k into a fresh checkpoint. Chat space will drop on your next reply.'
+  );
+
+  // Priority 0: !hasPre && hasSum cites ~<sum> checkpoint; !hasPre && !hasSum cites fresh checkpoint; [] is rejected
+  const p0SumOnly = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [makeStep(1, { totalContext: 40_000 })],
+    pendingCompaction: { preTokens: 0, summaryTokens: 6_145, manualCompact: false },
+  });
+  assert.equal(p0SumOnly.kind, 'pending_auto_compact');
+  assert.equal(
+    p0SumOnly.body,
+    'Conversation summarized into a ~6.14k checkpoint. Chat space will drop on your next reply.'
+  );
+
+  const p0Neither = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [makeStep(1, { totalContext: 40_000 })],
+    pendingCompaction: { preTokens: 0, summaryTokens: 0, manualCompact: false },
+  });
+  assert.equal(
+    p0Neither.body,
+    'Conversation summarized into a fresh checkpoint. Chat space will drop on your next reply.'
+  );
+
+  assert.equal(
+    changeNote.resolveWhyItChanged({
+      hasData: true,
+      steps: [makeStep(1), makeStep(2, { delta: 4_000, cacheHitPct: 90 })],
+      pendingCompaction: [],
+    }),
+    null
   );
 
   // Priority 3: Cooldown (Claude 300s, OpenAI 600s, Gemini 1800s, unknown 300s) + cacheHitPct < 50 beats Priority 4

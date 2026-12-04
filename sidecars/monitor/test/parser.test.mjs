@@ -22,6 +22,7 @@ import {
   formatModelName,
   inferContextWindow,
   inferModelMeta,
+  isBrowserCheckpointRecord,
   isCompactionCheckpointRecord,
   isCompactionDrop,
   isMissingFsError,
@@ -61,6 +62,21 @@ test('inferModelMeta and inferContextWindow handle known model families accurate
     family: 'gemini',
     inferred: true,
   });
+  assert.deepEqual(inferModelMeta('gemini-4-neon-1m-high'), {
+    contextWindow: 1_000_000,
+    family: 'gemini',
+    inferred: true,
+  });
+  assert.deepEqual(inferModelMeta('gemini-2.1m-test'), {
+    contextWindow: 512_000,
+    family: 'gemini',
+    inferred: true,
+  });
+  assert.deepEqual(inferModelMeta('claude-4.1m-preview'), {
+    contextWindow: 200_000,
+    family: 'claude',
+    inferred: true,
+  });
   assert.deepEqual(inferModelMeta('gpt-5-codex'), {
     contextWindow: 400_000,
     family: 'openai',
@@ -96,6 +112,8 @@ test('inferModelMeta and inferContextWindow handle known model families accurate
 
 test('formatModelName formats model IDs cleanly', () => {
   assert.equal(formatModelName('gemini-4-neon-high'), 'Gemini 4 Neon High');
+  assert.equal(formatModelName('gemini-4-neon-1m'), 'Gemini 4 Neon 1M');
+  assert.equal(formatModelName('claude-opus-4-1m'), 'Claude Opus 4 1M');
   assert.equal(formatModelName('gemini-flash-worker-agy'), 'Gemini Flash Worker AGY');
   assert.equal(formatModelName('gpt-5.1-xhigh'), 'Gpt 5.1 X-High');
   assert.equal(formatModelName(''), 'Unknown model');
@@ -1545,6 +1563,160 @@ test('tracks CHECKPOINT compaction records as pendingCompaction and clears on ne
     assert.equal(afterReply.steps[1].manualCompact, true);
     assert.equal(afterReply.compactionEvents[0].checkpointConfirmed, true);
     assert.equal(afterReply.compactionEvents[0].summaryTokens, 6_145);
+    assert.equal(afterReply.compactionEvents[0].preTokens, 302_305);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('checkpoint precedence, anchored regexes, pendingCompaction edge cases, interveningModels, and >512k overshoot', () => {
+  const dir = makeTempDir();
+  try {
+    // 1. Anchored checkpoint regexes & compaction precedence over quoted browser headings
+    const quotedContent = '# Resuming from a compaction\n\nSummary quoted:\n# Browser Session Checkpoint\nDetails';
+    assert.equal(isCompactionCheckpointRecord({ type: 'CHECKPOINT', content: quotedContent }), true);
+    assert.equal(isBrowserCheckpointRecord({ type: 'CHECKPOINT', content: quotedContent }), false);
+
+    // Inline prose mentions match neither anchored regex
+    assert.equal(
+      isCompactionCheckpointRecord({ type: 'CHECKPOINT', content: 'Notes about resuming from a compaction.' }),
+      false
+    );
+    assert.equal(
+      isBrowserCheckpointRecord({ type: 'CHECKPOINT', content: 'We discussed Browser Session Checkpoint earlier.' }),
+      false
+    );
+
+    // 2. Quoted browser heading in compaction CHECKPOINT stays pendingCompaction with isBrowserHelper: false,
+    //    output-only step preserves pendingCompaction and records interveningModels, and >512k overshoot stays unclamped
+    const p1 = join(dir, 'quoted-and-overshoot.jsonl');
+    writeFileSync(
+      p1,
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          step_index: 1,
+          model: 'gemini-4-neon-high',
+          input_tokens: 92_000,
+          cache_read_tokens: 500_000,
+          output_tokens: 200,
+        },
+        {
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          created_at: '2026-12-04T09:00:00Z',
+          content: quotedContent,
+        },
+        // Output-only intervening cross-model step preserves pendingCompaction & records interveningModels
+        {
+          type: 'PLANNER_RESPONSE',
+          step_index: 3,
+          model: 'claude-opus-4',
+          input_tokens: 0,
+          cache_read_tokens: 0,
+          output_tokens: 80,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n'
+    );
+
+    const cache = new Map();
+    const mid = parseTranscriptIncremental(p1, cache);
+    assert.equal(mid.isBrowserHelper, false);
+    assert.equal(mid.model, 'claude-opus-4');
+    // Latest step is output-only (totalContext 0), verify step 1 overshoot values directly
+    assert.equal(mid.steps[0].totalContext, 592_000);
+    // Pending compaction survived output-only step and fell back to prevTotalContext (592_000) when CHECKPOINT lacked tokens
+    assert.deepEqual(mid.pendingCompaction, {
+      createdAt: '2026-12-04T09:00:00Z',
+      preTokens: 592_000,
+      summaryTokens: 0,
+      manualCompact: false,
+    });
+
+    // Next context-bearing step confirms compaction and attaches interveningModels
+    appendFileSync(
+      p1,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 4,
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 45_000,
+        cache_read_tokens: 0,
+        output_tokens: 120,
+      }) + '\n'
+    );
+    const afterBounce = parseTranscriptIncremental(p1, cache);
+    assert.equal(afterBounce.isBrowserHelper, false);
+    assert.equal(afterBounce.pendingCompaction, null);
+    assert.equal(afterBounce.compactions, 1);
+    assert.equal(afterBounce.compactionEvents[0].preTokens, 592_000);
+    assert.equal(afterBounce.compactionEvents[0].checkpointConfirmed, true);
+    assert.deepEqual(afterBounce.compactionEvents[0].interveningModels, ['claude-opus-4']);
+
+    // 3. Direct overshoot snapshot (>512k): unclamped fillPct > 100 and remainingTokens: 0
+    const pOver = join(dir, 'overshoot.jsonl');
+    writeFileSync(
+      pOver,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 1,
+        model: 'gemini-4-neon-high',
+        input_tokens: 92_000,
+        cache_read_tokens: 500_000,
+        output_tokens: 150,
+      }) + '\n'
+    );
+    const overSnap = parseTranscriptIncremental(pOver);
+    assert.equal(overSnap.contextWindow, 512_000);
+    assert.equal(overSnap.currentContext, 592_000);
+    assert.equal(overSnap.fillPct, 115.6);
+    assert.equal(overSnap.remainingTokens, 0);
+
+    // 4. Confirmed pendingCompaction marks compacted: true even below drop ratio (small /compact)
+    const pSmall = join(dir, 'small-compact.jsonl');
+    writeFileSync(
+      pSmall,
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          step_index: 1,
+          model: 'gemini-4-neon-high',
+          input_tokens: 10_000,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+        },
+        { type: 'USER_INPUT', content: '/compact' },
+        {
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          input_tokens: 12_000,
+          cache_read_tokens: 0,
+          output_tokens: 2_500,
+          content: '# Resuming from a compaction\nSmall summary',
+        },
+        {
+          type: 'PLANNER_RESPONSE',
+          step_index: 4,
+          model: 'gemini-4-neon-high',
+          input_tokens: 9_500,
+          cache_read_tokens: 0,
+          output_tokens: 100,
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n'
+    );
+    const smallSnap = parseTranscriptIncremental(pSmall);
+    assert.equal(smallSnap.pendingCompaction, null);
+    assert.equal(smallSnap.compactions, 1);
+    assert.equal(smallSnap.steps[1].compacted, true);
+    assert.equal(smallSnap.steps[1].manualCompact, true);
+    assert.equal(smallSnap.compactionEvents[0].preTokens, 12_000);
+    assert.equal(smallSnap.compactionEvents[0].postTokens, 9_500);
+    assert.equal(smallSnap.compactionEvents[0].checkpointConfirmed, true);
+    assert.equal(smallSnap.compactionEvents[0].summaryTokens, 2_500);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
