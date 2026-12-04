@@ -10,14 +10,14 @@
 
 <p align="center">
   <a href="https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest">
-    <img src="https://img.shields.io/github/v/release/RazvanBugoi/antigravity-context-monitor?style=flat-square&color=4F8FF7&label=release" alt="Latest release" />
+    <img src="https://img.shields.io/github/v/release/RazvanBugoi/antigravity-context-monitor?style=flat-square&color=4F8FF7&label=release" alt="Latest release" width="94" height="20" />
   </a>
   <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/RazvanBugoi/antigravity-context-monitor?style=flat-square&color=34C759" alt="MIT License" />
+    <img src="https://img.shields.io/github/license/RazvanBugoi/antigravity-context-monitor?style=flat-square&color=34C759" alt="MIT License" width="78" height="20" />
   </a>
-  <img src="https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square" alt="Node.js 18+" />
-  <img src="https://img.shields.io/badge/dependencies-zero-4F8FF7?style=flat-square" alt="Zero dependencies" />
-  <img src="https://img.shields.io/badge/transcripts-100%25%20local-248D42?style=flat-square" alt="100% local transcripts" />
+  <img src="https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square" alt="Node.js 18+" width="84" height="20" />
+  <img src="https://img.shields.io/badge/dependencies-zero-4F8FF7?style=flat-square" alt="Zero dependencies" width="118" height="20" />
+  <img src="https://img.shields.io/badge/transcripts-100%25%20local-248D42?style=flat-square" alt="100% local transcripts" width="140" height="20" />
 </p>
 
 <p align="center">
