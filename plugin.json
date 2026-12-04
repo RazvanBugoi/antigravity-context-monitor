@@ -2,7 +2,7 @@
   "name": "context-monitor",
   "displayName": "Context Monitor",
   "description": "Real-time context window and prompt-cache hit monitor in the side pane, automatically tracking whichever conversation you are viewing.",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Razvan Bugoi",

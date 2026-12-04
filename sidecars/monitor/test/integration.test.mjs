@@ -795,6 +795,7 @@ test('integration: end-to-end release updater via service -> app UI (UPD-01, UPD
     const svc = createMonitorService({
       baseDir: MONITOR_DIR,
       pluginRoot,
+      pluginVersion: '1.3.0',
       updaterStateDir: stateDir,
       appDataDirs: [appData],
       getTitle: () => 'Updater E2E Chat',

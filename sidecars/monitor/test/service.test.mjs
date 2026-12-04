@@ -34,7 +34,7 @@ function makeTempDir() {
 
 test('readPluginVersion and static/page handlers interpolate version and enforce no-store caching', () => {
   const version = readPluginVersion(MONITOR_DIR);
-  assert.equal(version, '1.3.0');
+  assert.equal(version, '1.4.0');
 
   const svc = createMonitorService({
     baseDir: MONITOR_DIR,
@@ -1151,6 +1151,7 @@ test('service exposes STATIC_ROUTES /updater-ui.js, folds update state into ETag
     const svc = createMonitorService({
       baseDir: MONITOR_DIR,
       pluginRoot,
+      pluginVersion: '1.3.0',
       updaterStateDir: join(dir, 'sidecar_data'),
       appDataDirs: [appData],
       getTitle: () => 'Update Chat',

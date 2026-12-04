@@ -53,7 +53,7 @@ export function readPluginVersion(baseDir = __dirname) {
       // Try next fallback.
     }
   }
-  return '1.3.0';
+  return '1.4.0';
 }
 
 function safeReaddir(p) {

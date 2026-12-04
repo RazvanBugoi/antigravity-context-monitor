@@ -845,7 +845,7 @@ function writeDismissedVersion(stateFilePath, version, fsOps = {}) {
 export function createDisabledUpdateSnapshot(currentVersion) {
   return Object.freeze({
     state: 'idle',
-    currentVersion: String(currentVersion || '1.3.0'),
+    currentVersion: String(currentVersion || '1.4.0'),
     latestVersion: null,
     releaseUrl: RELEASES_PAGE_URL,
     releaseNotes: '',
@@ -864,7 +864,7 @@ export function createDisabledUpdateSnapshot(currentVersion) {
  * @param {object} options
  */
 export function createUpdater(options = {}) {
-  const currentVersion = parseSemver(String(options.currentVersion || '1.3.0'))?.normalized || String(options.currentVersion || '1.3.0');
+  const currentVersion = parseSemver(String(options.currentVersion || '1.4.0'))?.normalized || String(options.currentVersion || '1.4.0');
   const pluginRoot = resolve(options.pluginRoot || process.cwd());
   const stateDir = options.stateDir !== undefined ? options.stateDir : process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR || '';
   const stateFilePath = stateDir ? join(resolve(stateDir), STATE_FILENAME) : '';
