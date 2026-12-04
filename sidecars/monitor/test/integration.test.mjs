@@ -128,7 +128,7 @@ test('integration: static routes, forwarded conversationId/etag, subagents: null
 
     const activePath = writeTranscript(appData, activeId, [
       { type: 'USER_INPUT', text: 'Analyze rate limiter' },
-      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 20_000, cache_read_tokens: 140_000, output_tokens: 120, created_at: '2026-12-01T09:59:50Z' },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 20_000, cache_read_tokens: 180_000, output_tokens: 120, created_at: '2026-12-01T09:59:50Z' },
     ]);
 
     const svc = createMonitorService({
@@ -167,7 +167,7 @@ test('integration: static routes, forwarded conversationId/etag, subagents: null
       const doc = dom.document;
       const tip = doc.getElementById('cm-tooltip');
 
-      // 1. Initial poll -> 'scanning', subagents: null handled safely, zoomed? (160k heavyAt, 160k bar >= 52%!)
+      // 1. Initial poll -> 'scanning', subagents: null handled safely, 200k >= 52% of 358.4k starter_capped
       await clock.flushMicrotasks();
       assert.equal(forwardedRequests.length, 1);
       assert.equal(forwardedRequests[0].conversationId, activeId);
@@ -175,13 +175,13 @@ test('integration: static routes, forwarded conversationId/etag, subagents: null
       assert.equal(doc.getElementById('dashboard').classList.contains('hidden'), false);
       assert.equal(doc.getElementById('stat-helpers-wrap').classList.contains('hidden'), true);
       assert.equal(doc.getElementById('guide-key-unlearned').textContent, 'Checking chat history…');
-      assert.equal(doc.getElementById('guide-pill-heavy').textContent, 'Getting heavy · 160k');
+      assert.equal(doc.getElementById('guide-pill-heavy').textContent, 'Getting heavy · 358.4k');
 
       // Focus #guide-key-heavy across startup scan completion
       const keyHeavy = doc.getElementById('guide-key-heavy');
       keyHeavy.focus();
       assert.equal(doc.activeElement, keyHeavy);
-      assert.ok(tip.innerHTML.includes('Starter default (160k)'));
+      assert.ok(tip.innerHTML.includes('Starter (70% of 512k window)'));
 
       // 2. Startup scan completes -> second poll forwards poll1's etag and gets learned compactionGuide (240k / ~320k)
       await svc.whenScanReady();
@@ -446,7 +446,7 @@ test('integration: all 16 functional Phase 3 states (17 EXPERIENCE.md rows) via 
       await clock.advanceTime(1200);
       assert.equal(noteEl.classList.contains('hidden'), true);
 
-      // State 8 (2+ chats) -> climb >= 240k on gemini-3-1-pro-high (268k / 1.00M)
+      // State 8 (2+ chats) -> climb >= 240k on gemini-3-1-pro-high (268k / 512k = 52.3%)
       appendFileSync(mainPath, JSON.stringify({
         type: 'PLANNER_RESPONSE', model: 'gemini-3-1-pro-high', input_tokens: 172_000, cache_read_tokens: 96_000, output_tokens: 100, created_at: '2026-12-01T10:00:45Z',
       }) + '\n');
@@ -454,8 +454,22 @@ test('integration: all 16 functional Phase 3 states (17 EXPERIENCE.md rows) via 
       assert.equal(banner.classList.contains('hidden'), false);
       assert.ok(doc.getElementById('heads-up-copy').textContent.includes('usually happens around ~320k'));
       assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Getting close to compact');
-      assert.equal(doc.getElementById('ctx-bar').style.width, '26.8%');
+      assert.equal(doc.getElementById('ctx-bar').style.width, '52.3%');
       assert.equal(doc.getElementById('ctx-bar').className, 'bar-fill warn');
+
+      // CHECKPOINT completed before next reply -> immediate pendingCompaction change note
+      appendFileSync(mainPath, JSON.stringify({
+        type: 'CHECKPOINT',
+        source: 'SYSTEM',
+        content: '# Resuming from a compaction\nSummary body',
+        input_tokens: 268_000,
+        cache_read_tokens: 0,
+        output_tokens: 5_200,
+        created_at: '2026-12-01T10:00:50Z',
+      }) + '\n');
+      await clock.advanceTime(1200);
+      assert.equal(doc.getElementById('change-note-title').textContent, 'Why it changed: Auto-compact finished');
+      assert.ok(doc.getElementById('change-note-body').textContent.includes('~5.20k checkpoint'));
 
       // State 11: Post-compaction recovery -> drops below 240k, clears banner, swaps #change-note
       appendFileSync(mainPath, JSON.stringify({

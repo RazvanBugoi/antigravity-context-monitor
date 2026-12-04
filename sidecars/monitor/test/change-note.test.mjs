@@ -122,14 +122,57 @@ test('resolveWhyItChanged enforces strict 4-step priority, seams, and steady/Tur
   assert.equal(p2TieBreak.title, 'Why it changed: Switched to Claude Sonnet 4');
   assert.equal(p2TieBreak.body, 'Changed models from Gemini 3.1 Pro High. Fast memory resets for one reply before warming back up.');
 
-  const p2NoPrev = changeNote.resolveWhyItChanged({
+  const p2NoPrevCold = changeNote.resolveWhyItChanged({
     hasData: true,
     steps: [
       makeStep(1),
-      makeStep(2, { modelLabel: 'Claude Opus 4', modelSwitched: true, prevModelLabel: '' }),
+      makeStep(2, { modelLabel: 'Claude Opus 4', modelSwitched: true, prevModelLabel: '', cacheHitPct: 12 }),
     ],
   });
-  assert.equal(p2NoPrev.body, 'Changed models mid-chat. Fast memory resets for one reply before warming back up.');
+  assert.equal(p2NoPrevCold.body, 'Changed models mid-chat. Fast memory resets for one reply before warming back up.');
+
+  const p2WarmOrchestrator = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [
+      makeStep(1),
+      makeStep(2, {
+        modelLabel: 'Gemini 4 Neon High',
+        modelSwitched: true,
+        prevModelLabel: 'Gemini 4 Hydrogen X-High',
+        cacheHitPct: 88.4,
+      }),
+    ],
+  });
+  assert.equal(p2WarmOrchestrator.title, 'Why it changed: Switched to Gemini 4 Neon High');
+  assert.equal(
+    p2WarmOrchestrator.body,
+    'Changed models from Gemini 4 Hydrogen X-High. Fast memory stayed warm (88% reused).'
+  );
+
+  // Priority 0: Pending compaction checkpoint before next reply arrives (even on Turn 1)
+  const p0Manual = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [makeStep(1, { totalContext: 299_000 })],
+    pendingCompaction: { preTokens: 302_300, summaryTokens: 6_145, manualCompact: true },
+  });
+  assert.equal(p0Manual.kind, 'pending_manual_compact');
+  assert.equal(p0Manual.title, 'Why it changed: /compact finished');
+  assert.equal(
+    p0Manual.body,
+    'Summarized 302.3k into a ~6.14k checkpoint. Chat space will drop on your next reply.'
+  );
+
+  const p0Auto = changeNote.resolveWhyItChanged({
+    hasData: true,
+    steps: [makeStep(1), makeStep(2, { totalContext: 509_000 })],
+    pendingCompaction: { preTokens: 514_600, summaryTokens: 0, manualCompact: false },
+  });
+  assert.equal(p0Auto.kind, 'pending_auto_compact');
+  assert.equal(p0Auto.title, 'Why it changed: Auto-compact finished');
+  assert.equal(
+    p0Auto.body,
+    'Summarized 514.6k into a fresh checkpoint. Chat space will drop on your next reply.'
+  );
 
   // Priority 3: Cooldown (Claude 300s, OpenAI 600s, Gemini 1800s, unknown 300s) + cacheHitPct < 50 beats Priority 4
   const p3Gemini = changeNote.resolveWhyItChanged({

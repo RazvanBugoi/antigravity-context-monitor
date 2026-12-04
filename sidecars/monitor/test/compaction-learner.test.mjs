@@ -17,8 +17,10 @@ import {
   computeMedian,
   createCompactionLearner,
   isBrowserCheckpointRecord,
+  isCompactionCheckpointRecord,
   isGenuineAutoCompaction,
   isManualCompactInput,
+  normalizeCompactionModelKey,
   scanTranscriptForCompactions,
 } from '../compaction-learner.mjs';
 
@@ -62,6 +64,20 @@ test('computeMedian and computeCompactionGuide handle odd/even medians, starter 
     scanState: 'scanning',
   });
 
+  const starter512k = computeCompactionGuide({
+    observedCompactTokens: null,
+    sampleCount: 0,
+    contextWindow: 512_000,
+    scanState: 'ready',
+  });
+  assert.deepEqual(starter512k, {
+    observedCompactTokens: null,
+    sampleCount: 0,
+    heavyAt: 358_400,
+    heavyBasis: 'starter_capped',
+    scanState: 'ready',
+  });
+
   const starter1M = computeCompactionGuide({
     observedCompactTokens: null,
     sampleCount: 0,
@@ -71,7 +87,7 @@ test('computeMedian and computeCompactionGuide handle odd/even medians, starter 
   assert.deepEqual(starter1M, {
     observedCompactTokens: null,
     sampleCount: 0,
-    heavyAt: 160_000,
+    heavyAt: 360_000,
     heavyBasis: 'starter_default',
     scanState: 'ready',
   });
@@ -85,7 +101,7 @@ test('computeMedian and computeCompactionGuide handle odd/even medians, starter 
   assert.deepEqual(missingWin, {
     observedCompactTokens: null,
     sampleCount: 0,
-    heavyAt: 160_000,
+    heavyAt: 360_000,
     heavyBasis: 'starter_default',
     scanState: 'error',
   });
@@ -392,7 +408,7 @@ test('createCompactionLearner scans asynchronously read-only, computes per-chat 
     assert.deepEqual(learner.getGuide('gemini-4-neon-high', 1_000_000), {
       observedCompactTokens: null,
       sampleCount: 0,
-      heavyAt: 160_000,
+      heavyAt: 360_000,
       heavyBasis: 'starter_default',
       scanState: 'scanning',
     });
@@ -608,7 +624,7 @@ test('computeMedian rejects non-numeric falsy/collection inputs and computeCompa
     {
       observedCompactTokens: null,
       sampleCount: 0,
-      heavyAt: 160_000,
+      heavyAt: 360_000,
       heavyBasis: 'starter_default',
       scanState: 'ready',
     }
@@ -643,11 +659,75 @@ test('computeMedian rejects non-numeric falsy/collection inputs and computeCompa
     {
       observedCompactTokens: null,
       sampleCount: 0,
-      heavyAt: 160_000,
+      heavyAt: 360_000,
       heavyBasis: 'starter_default',
       scanState: 'ready',
     }
   );
+});
+
+test('normalizeCompactionModelKey pools thinking-effort variants while isolating distinct models and -1m variants', async () => {
+  assert.equal(normalizeCompactionModelKey('gemini-4-neon-high'), 'gemini-4-neon');
+  assert.equal(normalizeCompactionModelKey('gemini-4-neon-xhigh'), 'gemini-4-neon');
+  assert.equal(normalizeCompactionModelKey('gemini-4-neon-medium'), 'gemini-4-neon');
+  assert.equal(normalizeCompactionModelKey('gemini-4-hydrogen-tiered-high'), 'gemini-4-hydrogen');
+  assert.equal(normalizeCompactionModelKey('gemini-4-neon-1m'), 'gemini-4-neon-1m');
+  assert.equal(normalizeCompactionModelKey('claude-opus-4-6-thinking'), 'claude-opus-4-6-thinking');
+  assert.equal(
+    isCompactionCheckpointRecord({ type: 'CHECKPOINT', content: '# Resuming from a compaction\nSummary' }),
+    true
+  );
+
+  // Same-base-model effort change counts as genuine; cross-model switch does not
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 500_000,
+      postTokens: 30_000,
+      prevModel: 'gemini-4-neon-high',
+      model: 'gemini-4-neon-xhigh',
+      modelSwitched: true,
+    }),
+    true
+  );
+  assert.equal(
+    isGenuineAutoCompaction({
+      preTokens: 500_000,
+      postTokens: 30_000,
+      prevModel: 'gemini-4-neon-high',
+      model: 'gemini-4-hydrogen-xhigh',
+      modelSwitched: true,
+    }),
+    false
+  );
+
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    writeTranscript(appData, '90000000-0000-0000-0000-000000000001', [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 490_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'CHECKPOINT', content: '# Resuming from a compaction\nSummary', input_tokens: 490_000, cache_read_tokens: 0, output_tokens: 5000 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 30_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    writeTranscript(appData, '90000000-0000-0000-0000-000000000002', [
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 510_000, cache_read_tokens: 0, output_tokens: 50 },
+      { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', input_tokens: 32_000, cache_read_tokens: 0, output_tokens: 50 },
+    ]);
+    const learner = createCompactionLearner({ appDataDirs: [appData] });
+    await learner.whenReady();
+
+    // Effort tiers pool together: querying neon-medium sees median 500k from neon-high + neon-xhigh
+    assert.deepEqual(learner.getGuide('gemini-4-neon-medium', 512_000), {
+      observedCompactTokens: 500_000,
+      sampleCount: 2,
+      heavyAt: 375_000,
+      heavyBasis: 'learned',
+      scanState: 'ready',
+    });
+    // Distinct 1M variant stays unlearned
+    assert.equal(learner.getGuide('gemini-4-neon-1m', 1_000_000).sampleCount, 0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('scanTranscriptForCompactions excludes prefix-truncated reads and preserves state across zero-context output-only steps', async () => {

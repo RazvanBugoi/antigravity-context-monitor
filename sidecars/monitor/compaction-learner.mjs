@@ -12,6 +12,7 @@ import {
   advancePlannerCompactionState,
   discoverDiskHelpers,
   isBrowserCheckpointRecord,
+  isCompactionCheckpointRecord,
   isCompactionDrop,
   isManualCompactInput,
   isMissingFsError,
@@ -19,14 +20,16 @@ import {
   positiveIntOr,
 } from './parser.mjs';
 
-export { isBrowserCheckpointRecord, isManualCompactInput };
+export { isBrowserCheckpointRecord, isCompactionCheckpointRecord, isManualCompactInput };
 
-const DEFAULT_HEAVY_AT = 160_000;
-const DEFAULT_MAX_FILES = 150;
+const DEFAULT_HEAVY_AT = 360_000;
+const DEFAULT_MAX_FILES = 500;
 const DEFAULT_MAX_FILE_BYTES = 4 * 1024 * 1024;
-const DEFAULT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
-const DEFAULT_MAX_BRAIN_DIRS = 500;
+const DEFAULT_MAX_TOTAL_BYTES = 96 * 1024 * 1024;
+const DEFAULT_MAX_BRAIN_DIRS = 4000;
 const READ_CHUNK_BYTES = 64 * 1024;
+const EFFORT_SUFFIX_RE =
+  /(?:-(?:tiered|effort))?-(?:xhigh|extra[-_]?high|high|medium|low|minimal)$/;
 
 function toFiniteNumber(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -41,6 +44,26 @@ function toFiniteNumber(value) {
 
 function normalizeModelKey(model) {
   return typeof model === 'string' ? model.trim().toLowerCase() : '';
+}
+
+/**
+ * Normalize a model ID into a compaction-learning bucket by stripping trailing
+ * thinking-effort modifiers (e.g. `-high`, `-xhigh`, `-tiered-high`, `-medium`)
+ * so effort variants of the same model pool observations together without merging
+ * distinct models or explicit `-1m` context variants.
+ *
+ * @param {string} model
+ * @returns {string}
+ */
+export function normalizeCompactionModelKey(model) {
+  let key = normalizeModelKey(model);
+  if (!key) return '';
+  let prev = '';
+  while (key !== prev) {
+    prev = key;
+    key = key.replace(EFFORT_SUFFIX_RE, '');
+  }
+  return key;
 }
 
 function normalizeConvId(convId) {
@@ -81,10 +104,12 @@ export function isGenuineAutoCompaction(event) {
   if (preTokens === null || postTokens === null) return false;
   if (!isCompactionDrop(preTokens, postTokens)) return false;
 
-  const prevModel = normalizeModelKey(event.prevModel);
-  const stepModel = normalizeModelKey(event.model ?? event.stepModel);
-  if (!prevModel || !stepModel || prevModel !== stepModel) return false;
-  if (event.modelSwitched) return false;
+  const rawPrev = normalizeModelKey(event.prevModel);
+  const rawStep = normalizeModelKey(event.model ?? event.stepModel);
+  const prevKey = normalizeCompactionModelKey(rawPrev);
+  const stepKey = normalizeCompactionModelKey(rawStep);
+  if (!prevKey || !stepKey || prevKey !== stepKey) return false;
+  if (event.modelSwitched && rawPrev === rawStep) return false;
   if (event.manualCompact) return false;
   if (event.browserCheckpoint) return false;
   if (event.isBrowserHelper || event.isHelper) return false;
@@ -192,6 +217,7 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
     prevTotalContext: 0,
     pendingManualCompact: false,
     pendingBrowserCheckpoint: false,
+    pendingCompaction: null,
   };
   let isBrowserHelper = false;
   const events = [];
@@ -215,6 +241,12 @@ export async function scanTranscriptForCompactions(filePath, options = {}) {
       if (isBrowserCheckpointRecord(obj)) {
         state.pendingBrowserCheckpoint = true;
         isBrowserHelper = true;
+      } else if (isCompactionCheckpointRecord(obj)) {
+        const cpOut = Number(obj.output_tokens);
+        state.pendingCompaction = {
+          manualCompact: Boolean(state.pendingManualCompact),
+          summaryTokens: Number.isFinite(cpOut) && cpOut > 0 ? cpOut : 0,
+        };
       }
       return;
     }
@@ -372,7 +404,7 @@ export function createCompactionLearner(options = {}) {
     const byModel = new Map();
     for (const ev of events || []) {
       if (!isGenuineAutoCompaction(ev)) continue;
-      const mKey = normalizeModelKey(ev.model ?? ev.stepModel);
+      const mKey = normalizeCompactionModelKey(ev.model ?? ev.stepModel);
       if (!mKey) continue;
       let list = byModel.get(mKey);
       if (!list) {
@@ -409,7 +441,7 @@ export function createCompactionLearner(options = {}) {
   }
 
   function getGuide(model, contextWindow) {
-    const mKey = normalizeModelKey(model);
+    const mKey = normalizeCompactionModelKey(model);
     const convMap = mKey ? observationsByModel.get(mKey) : null;
     const sampleCount = convMap ? convMap.size : 0;
     const observedCompactTokens = sampleCount > 0 ? computeMedian([...convMap.values()]) : null;

@@ -419,8 +419,8 @@ test('handleContext exposes frozen compactionGuide, invalidates ETag on scan com
     assert.deepEqual(snapScanning.compactionGuide, {
       observedCompactTokens: null,
       sampleCount: 0,
-      heavyAt: 160_000,
-      heavyBasis: 'starter_default',
+      heavyAt: 358_400,
+      heavyBasis: 'starter_capped',
       scanState: 'scanning',
     });
 

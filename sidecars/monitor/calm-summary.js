@@ -50,7 +50,12 @@
       throw new TypeError('Cannot render summary card without latest step');
     }
     const $ = (id) => doc.getElementById(id);
-    const fill = Math.min(100, Math.max(0, Number(snap.fillPct) || 0));
+    const rawFill = Math.max(0, Number(snap.fillPct) || 0);
+    const fill = Math.min(100, rawFill);
+    const overWindow =
+      Number.isFinite(Number(snap.contextWindow)) &&
+      Number(snap.contextWindow) > 0 &&
+      Number(snap.currentContext) > Number(snap.contextWindow);
     const hasLearnedHeadsUp =
       typeof hasLearnedHeadsUpArg === 'boolean'
         ? hasLearnedHeadsUpArg
@@ -60,7 +65,7 @@
     setTextIfChanged($('ctx-limit'), `/ ${fmtGuideTokens(snap.contextWindow)} full window`);
     setTextIfChanged($('space-delta'), resolveSpaceDelta(latest));
 
-    const status = resolveCtxStatus(fill, hasLearnedHeadsUp);
+    const status = resolveCtxStatus(rawFill, hasLearnedHeadsUp);
     const pillEl = $('ctx-status-pill');
     setTextIfChanged(pillEl, status.label);
     setClassIfChanged(pillEl, `status-pill ${status.cls}`);
@@ -69,13 +74,21 @@
     setStyleIfChanged(barEl, 'width', `${Math.min(100, Math.max(fill, 1))}%`);
     setClassIfChanged(
       barEl,
-      `bar-fill${fill >= 80 ? ' error' : fill >= 60 || hasLearnedHeadsUp ? ' warn' : ''}`
+      `bar-fill${rawFill >= 80 ? ' error' : rawFill >= 60 || hasLearnedHeadsUp ? ' warn' : ''}`
     );
 
     const headroomEl = $('ctx-headroom');
     if (headroomEl) {
       let headroomHtml = '';
-      if (typeof snap.remainingTokens === 'number' && Number.isFinite(snap.remainingTokens)) {
+      if (overWindow) {
+        const overBy = Number(snap.currentContext) - Number(snap.contextWindow);
+        headroomHtml = `<strong>Over by ${esc(fmtGuideTokens(overBy))}</strong> · auto-compact likely next`;
+        const compCount = Number(snap.compactions) || 0;
+        if (compCount > 0) {
+          const c = Math.round(compCount);
+          headroomHtml += ` · ${c} ${c === 1 ? 'compact' : 'compacts'}`;
+        }
+      } else if (typeof snap.remainingTokens === 'number' && Number.isFinite(snap.remainingTokens)) {
         headroomHtml = `<strong>${esc(fmtGuideTokens(snap.remainingTokens))}</strong> left before full window`;
         const rawEst = snap.estStepsLeft != null ? Number(snap.estStepsLeft) : NaN;
         if (Number.isFinite(rawEst)) {
@@ -92,7 +105,7 @@
       }
       setHtmlIfChanged(headroomEl, headroomHtml);
     }
-    setTextIfChanged($('ctx-window-pct'), `${fill.toFixed(1)}% of window`);
+    setTextIfChanged($('ctx-window-pct'), `${rawFill.toFixed(1)}% of window`);
 
     const userTurns = Number(snap.userTurns) || 0;
     const modelSteps = Number(snap.modelSteps) || 0;
@@ -210,14 +223,14 @@
         setClassIfChanged(barEl, 'memory-fill cold');
       }
     } else if (family === 'gemini') {
-      if (elapsedSec < 120) {
-        const pct = 100 - (elapsedSec / 120) * 20;
+      if (elapsedSec < 300) {
+        const pct = 100 - (elapsedSec / 300) * 20;
         setTextIfChanged(pillEl, 'Warm');
         setClassIfChanged(pillEl, 'status-pill ok');
         setStyleIfChanged(barEl, 'width', `${pct.toFixed(1)}%`);
         setClassIfChanged(barEl, 'memory-fill');
       } else if (elapsedSec < 1800) {
-        const pct = Math.max(6, 80 - ((elapsedSec - 120) / 1680) * 74);
+        const pct = Math.max(6, 80 - ((elapsedSec - 300) / 1500) * 74);
         setTextIfChanged(pillEl, 'Cooling down');
         setClassIfChanged(pillEl, 'status-pill warn');
         setStyleIfChanged(barEl, 'width', `${pct.toFixed(1)}%`);
@@ -367,16 +380,20 @@
 
   function buildCtxLimitTooltip(snap) {
     if (!snap?.hasData) return '';
+    const overWindow =
+      Number(snap.contextWindow) > 0 && Number(snap.currentContext) > Number(snap.contextWindow);
     const rows = [
       `<div class="tt-head"><span>Full model window</span><span>${fmtExact(snap.contextWindow)}</span></div>`,
       `<div class="tt-row"><span class="tt-k">Currently used</span><span class="tt-v">${fmtExact(snap.currentContext)}</span></div>`,
-      `<div class="tt-row"><span class="tt-k">Space remaining</span><span class="tt-v">${fmtExact(snap.remainingTokens)}</span></div>`,
+      overWindow
+        ? `<div class="tt-row"><span class="tt-k">Over window by</span><span class="tt-v">+${fmtExact(snap.currentContext - snap.contextWindow)}</span></div>`
+        : `<div class="tt-row"><span class="tt-k">Space remaining</span><span class="tt-v">${fmtExact(snap.remainingTokens)}</span></div>`,
     ];
     if (snap.avgStepDelta) {
       rows.push(`<div class="tt-row"><span class="tt-k">Recent pace</span><span class="tt-v">+${fmtExact(snap.avgStepDelta)}/reply</span></div>`);
     }
     rows.push(
-      '<div class="tt-note">The top progress bar always stays anchored to the model\'s full window. Window size is inferred from the active model name.</div>'
+      '<div class="tt-note">The top progress bar always stays anchored to the model\'s effective Antigravity window (512k for Gemini models unless 1M is specified).</div>'
     );
     return rows.join('');
   }

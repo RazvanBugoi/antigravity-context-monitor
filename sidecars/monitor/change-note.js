@@ -46,7 +46,38 @@
   }
 
   function resolveWhyItChanged(snap) {
-    if (!snap?.hasData || !Array.isArray(snap.steps) || snap.steps.length < 2) {
+    if (!snap?.hasData || !Array.isArray(snap.steps) || snap.steps.length < 1) {
+      return null;
+    }
+
+    // Priority 0: Compaction checkpoint completed, waiting for next reply
+    if (snap.pendingCompaction && typeof snap.pendingCompaction === 'object') {
+      const pc = snap.pendingCompaction;
+      const preNum = Number(pc.preTokens);
+      const sumNum = Number(pc.summaryTokens);
+      const hasPre = Number.isFinite(preNum) && preNum > 0;
+      const hasSum = Number.isFinite(sumNum) && sumNum > 0;
+      const isManual = pc.manualCompact === true;
+      const title = isManual
+        ? 'Why it changed: /compact finished'
+        : 'Why it changed: Auto-compact finished';
+      let body;
+      if (hasPre && hasSum) {
+        body = `Summarized ${fmtGuideTokens(preNum)} into a ~${fmtGuideTokens(sumNum)} checkpoint. Chat space will drop on your next reply.`;
+      } else if (hasPre) {
+        body = `Summarized ${fmtGuideTokens(preNum)} into a fresh checkpoint. Chat space will drop on your next reply.`;
+      } else {
+        body = 'Conversation summarized into a fresh checkpoint. Chat space will drop on your next reply.';
+      }
+      return {
+        priority: 0,
+        kind: isManual ? 'pending_manual_compact' : 'pending_auto_compact',
+        title,
+        body,
+      };
+    }
+
+    if (snap.steps.length < 2) {
       return null;
     }
     const latest = snap.steps[snap.steps.length - 1];
@@ -91,13 +122,18 @@
         latest.modelLabel || snap.modelLabel || latest.model || snap.model || 'another model';
       const prevLabel =
         typeof latest.prevModelLabel === 'string' ? latest.prevModelLabel.trim() : '';
+      const switchHit = latest.cacheHitPct == null ? NaN : Number(latest.cacheHitPct);
+      const stayedWarm = Number.isFinite(switchHit) && switchHit >= 50;
+      const cacheSentence = stayedWarm
+        ? `Fast memory stayed warm (${Math.round(switchHit)}% reused).`
+        : 'Fast memory resets for one reply before warming back up.';
       return {
         priority: 2,
         kind: 'model_switched',
         title: `Why it changed: Switched to ${nextLabel}`,
         body: prevLabel
-          ? `Changed models from ${prevLabel}. Fast memory resets for one reply before warming back up.`
-          : 'Changed models mid-chat. Fast memory resets for one reply before warming back up.',
+          ? `Changed models from ${prevLabel}. ${cacheSentence}`
+          : `Changed models mid-chat. ${cacheSentence}`,
       };
     }
 

@@ -1258,7 +1258,7 @@ test('distinct guide IDs keep focus & tooltip steady across live polls, dismiss 
     keyHeavy.focus();
     assert.equal(doc.activeElement, keyHeavy);
     assert.equal(tip.classList.contains('hidden'), false);
-    assert.ok(tip.innerHTML.includes('Starter default (160k)'));
+    assert.ok(tip.innerHTML.includes('Starter default (360k)'));
 
     // Scan finishes -> focus MUST stay on #guide-key-heavy (never jump up to #guide-pill-heavy)
     mode = 'learned';

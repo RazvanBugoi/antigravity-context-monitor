@@ -355,11 +355,11 @@ test('Fast memory renders Turn 1, missing createdAt, Claude/OpenAI/Gemini/unknow
     assert.equal(pillEl.textContent, 'Cooled off');
     assert.equal(barEl.style.width, '0%');
 
-    // Gemini: Warm (<120s), Cooling down sloped (120..1799s), Cooled off (>=1800s)
-    check('gemini', 'gemini-3-pro', 60);
+    // Gemini: Warm (<300s), Cooling down sloped (300..1799s), Cooled off (>=1800s)
+    check('gemini', 'gemini-3-pro', 150);
     assert.equal(pillEl.textContent, 'Warm');
     assert.equal(barEl.style.width, '90.0%');
-    check(undefined, 'gemini-3-pro', 960);
+    check(undefined, 'gemini-3-pro', 1050);
     assert.equal(pillEl.textContent, 'Cooling down');
     assert.equal(barEl.style.width, '43.0%');
     check('gemini', 'gemini-3-pro', 2000);
@@ -560,4 +560,37 @@ test('DESIGN.md tokens & responsive @container pane rules hold with zero color-m
   assert.match(css, /@container\s+pane\s*\(min-width:\s*330px\)\s*and\s*\(max-width:\s*419px\)/);
   assert.match(css, /@container\s+pane\s*\(min-width:\s*420px\)/);
   assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)/);
+});
+
+test('summary card handles >100% single-step window overshoot cleanly with clamped bar and honest copy', () => {
+  const { app, dom } = setupSummary();
+  try {
+    const doc = dom.document;
+    const tip = doc.getElementById('cm-tooltip');
+    app.render(makeSnapshot({
+      model: 'gemini-4-neon-high',
+      modelLabel: 'Gemini 4 Neon High',
+      modelFamily: 'gemini',
+      contextWindow: 512_000,
+      currentContext: 592_000,
+      remainingTokens: 0,
+      fillPct: 115.6,
+      compactions: 1,
+      steps: [makeStep(1, { totalContext: 592_000, model: 'gemini-4-neon-high' })],
+    }));
+
+    assert.equal(doc.getElementById('ctx-bar').style.width, '100%');
+    assert.equal(doc.getElementById('ctx-bar').className, 'bar-fill error');
+    assert.equal(doc.getElementById('ctx-status-pill').textContent, 'Nearly full');
+    assert.equal(doc.getElementById('ctx-window-pct').textContent, '115.6% of window');
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('Over by 80k'));
+    assert.ok(doc.getElementById('ctx-headroom').textContent.includes('1 compact'));
+
+    dispatchPointer(doc.getElementById('ctx-limit'), 'pointerover', { clientX: 120, clientY: 90 });
+    assert.equal(tip.classList.contains('hidden'), false);
+    assert.ok(tip.innerHTML.includes('Over window by'));
+    assert.ok(tip.innerHTML.includes('+80,000'));
+  } finally {
+    app.destroy();
+  }
 });

@@ -1,5 +1,5 @@
 (() => {
-  const DEFAULT_HEAVY_AT = 160_000;
+  const DEFAULT_HEAVY_AT = 360_000;
   const MAX_CHART_STEPS = 40;
   const REVEAL_RATIO = 0.52;
   const HEADROOM_FACTOR = 1.12;
@@ -303,11 +303,11 @@
 
     if (ttKey === 'guide-heavy') {
       const { heavyAt, heavyBasis, compactAt } = resolved;
-      let basisLabel = 'Starter default (160k)';
+      let basisLabel = 'Starter default (360k)';
       if (heavyBasis === 'learned') {
         basisLabel = '75% of observed auto-compact';
       } else if (heavyBasis === 'starter_capped' && contextWindow > 0) {
-        basisLabel = `Starter (160k capped at 70% of ${fmtGuideTokens(contextWindow)})`;
+        basisLabel = `Starter (70% of ${fmtGuideTokens(contextWindow)} window)`;
       }
       const observedRow =
         compactAt != null

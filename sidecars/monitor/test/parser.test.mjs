@@ -22,6 +22,7 @@ import {
   formatModelName,
   inferContextWindow,
   inferModelMeta,
+  isCompactionCheckpointRecord,
   isCompactionDrop,
   isMissingFsError,
   parseTranscriptIncremental,
@@ -46,6 +47,16 @@ test('inferModelMeta and inferContextWindow handle known model families accurate
     inferred: true,
   });
   assert.deepEqual(inferModelMeta('gemini-4-neon-high'), {
+    contextWindow: 512_000,
+    family: 'gemini',
+    inferred: true,
+  });
+  assert.deepEqual(inferModelMeta('gemini-3.8-flash-high'), {
+    contextWindow: 512_000,
+    family: 'gemini',
+    inferred: true,
+  });
+  assert.deepEqual(inferModelMeta('gemini-4-neon-1m'), {
     contextWindow: 1_000_000,
     family: 'gemini',
     inferred: true,
@@ -85,6 +96,7 @@ test('inferModelMeta and inferContextWindow handle known model families accurate
 
 test('formatModelName formats model IDs cleanly', () => {
   assert.equal(formatModelName('gemini-4-neon-high'), 'Gemini 4 Neon High');
+  assert.equal(formatModelName('gemini-flash-worker-agy'), 'Gemini Flash Worker AGY');
   assert.equal(formatModelName('gpt-5.1-xhigh'), 'Gpt 5.1 X-High');
   assert.equal(formatModelName(''), 'Unknown model');
 });
@@ -142,7 +154,7 @@ test('parseTranscriptIncremental computes totals, warm cache, compaction, media,
     assert.equal(snap.modelSteps, 3);
     assert.equal(snap.compactions, 1);
     assert.equal(snap.currentContext, 12_000);
-    assert.equal(snap.remainingTokens, 988_000);
+    assert.equal(snap.remainingTokens, 500_000);
     assert.equal(snap.modelFamily, 'gemini');
     assert.equal(snap.totals.mediaItems, 1);
     assert.equal(snap.totals.mediaSteps, 1);
@@ -152,7 +164,7 @@ test('parseTranscriptIncremental computes totals, warm cache, compaction, media,
     assert.equal(snap.totals.warmCacheHitPct, 78.6);
     // avgStepDelta uses non-compacted positive deltas after turn 1 -> step 2 delta = +10000
     assert.equal(snap.avgStepDelta, 10_000);
-    assert.equal(snap.estStepsLeft, 98);
+    assert.equal(snap.estStepsLeft, 50);
     assert.equal(snap.steps[1].heavyReturns[0].tool, 'read_file');
     assert.equal(snap.steps[1].heavyReturns[0].bytes, 2048);
   } finally {
@@ -1451,6 +1463,88 @@ test('helper cache avoids thrashing near 64 helpers and isolates cached files by
     const resMax4 = discoverDiskHelpers(isolatedConv, { cache: isoCache, maxHelpers: 4, fsOps });
     assert.equal(resMax4.length, 4);
     assert.equal(readFileCalls, 2);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('tracks CHECKPOINT compaction records as pendingCompaction and clears on next planner reply', () => {
+  const dir = makeTempDir();
+  try {
+    const p = join(dir, 'transcript.jsonl');
+    const cache = new Map();
+
+    assert.equal(
+      isCompactionCheckpointRecord({ type: 'CHECKPOINT', content: '# Resuming from a compaction\nSummary' }),
+      true
+    );
+    assert.equal(
+      isCompactionCheckpointRecord({ type: 'CHECKPOINT', content: '# Browser Session Checkpoint\nSummary' }),
+      false
+    );
+
+    writeFileSync(
+      p,
+      [
+        {
+          type: 'PLANNER_RESPONSE',
+          step_index: 1,
+          created_at: '2026-12-03T18:40:00Z',
+          model: 'gemini-4-neon-high',
+          input_tokens: 9_000,
+          cache_read_tokens: 290_000,
+          output_tokens: 300,
+        },
+        {
+          type: 'USER_INPUT',
+          content: '<USER_REQUEST>\n/compact\n</USER_REQUEST>',
+        },
+        {
+          type: 'CHECKPOINT',
+          source: 'SYSTEM',
+          step_index: 3,
+          created_at: '2026-12-03T18:43:22Z',
+          input_tokens: 3_210,
+          cache_read_tokens: 299_095,
+          output_tokens: 6_145,
+          content: '# Resuming from a compaction\n\nSummary text',
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n') + '\n'
+    );
+
+    const beforeReply = parseTranscriptIncremental(p, cache);
+    assert.equal(beforeReply.modelSteps, 1);
+    assert.deepEqual(beforeReply.pendingCompaction, {
+      createdAt: '2026-12-03T18:43:22Z',
+      preTokens: 302_305,
+      summaryTokens: 6_145,
+      manualCompact: true,
+    });
+
+    // Next PLANNER_RESPONSE lands -> clears pendingCompaction and confirms compaction event
+    appendFileSync(
+      p,
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        step_index: 4,
+        created_at: '2026-12-03T18:45:00Z',
+        model: 'gemini-4-neon-high',
+        input_tokens: 31_402,
+        cache_read_tokens: 0,
+        output_tokens: 400,
+      }) + '\n'
+    );
+
+    const afterReply = parseTranscriptIncremental(p, cache);
+    assert.equal(afterReply.modelSteps, 2);
+    assert.equal(afterReply.pendingCompaction, null);
+    assert.equal(afterReply.compactions, 1);
+    assert.equal(afterReply.steps[1].compacted, true);
+    assert.equal(afterReply.steps[1].manualCompact, true);
+    assert.equal(afterReply.compactionEvents[0].checkpointConfirmed, true);
+    assert.equal(afterReply.compactionEvents[0].summaryTokens, 6_145);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

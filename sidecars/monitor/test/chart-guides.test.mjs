@@ -137,10 +137,18 @@ test('chart-guides enforces C3 sampleCount >= 1 and starter-basis guards across 
     assert.deepEqual({ ...chartGuides.resolveGuideThresholds({ contextWindow: 1_000_000 }) }, {
       compactAt: null,
       sampleCount: 0,
-      heavyAt: 160_000,
+      heavyAt: 360_000,
       heavyBasis: 'starter_default',
       scanState: 'ready',
       contextWindow: 1_000_000,
+    });
+    assert.deepEqual({ ...chartGuides.resolveGuideThresholds({ contextWindow: 512_000 }) }, {
+      compactAt: null,
+      sampleCount: 0,
+      heavyAt: 358_400,
+      heavyBasis: 'starter_capped',
+      scanState: 'ready',
+      contextWindow: 512_000,
     });
     assert.deepEqual({ ...chartGuides.resolveGuideThresholds({ contextWindow: 200_000 }) }, {
       compactAt: null,
@@ -153,7 +161,7 @@ test('chart-guides enforces C3 sampleCount >= 1 and starter-basis guards across 
     assert.deepEqual({ ...chartGuides.resolveGuideThresholds(null) }, {
       compactAt: null,
       sampleCount: 0,
-      heavyAt: 160_000,
+      heavyAt: 360_000,
       heavyBasis: 'starter_default',
       scanState: 'ready',
       contextWindow: 0,
@@ -199,7 +207,7 @@ test('chart-guides enforces C3 sampleCount >= 1 and starter-basis guards across 
       }
     );
     assert.equal(missingSampleLayout.compactAt, null);
-    assert.equal(missingSampleLayout.heavyAt, 160_000);
+    assert.equal(missingSampleLayout.heavyAt, 360_000);
 
     // 2. renderChartGuides with stale layout.compactAt but sampleCount === 0 hides compact guide & enforces starter heavyAt
     chartGuides.renderChartGuides(
@@ -247,7 +255,7 @@ test('chart-guides enforces C3 sampleCount >= 1 and starter-basis guards across 
     const emptyLayout = chartGuides.computeChartLayout([], undefined);
     assert.equal(emptyLayout.maxBar, 1);
     assert.equal(emptyLayout.includeGuides, false);
-    assert.equal(emptyLayout.heavyAt, 160_000);
+    assert.equal(emptyLayout.heavyAt, 360_000);
     assert.equal(emptyLayout.compactAt, null);
 
     // 4. buildGuideTooltipHtml guards (hasData: false returns '' EVEN when thresholds provided)
@@ -299,7 +307,7 @@ test('chart-guides enforces C3 sampleCount >= 1 and starter-basis guards across 
       { sampleCount: 0, heavyAt: 140_000, heavyBasis: 'starter_capped' }
     );
     assert.ok(cappedFromSnapHtml.includes('Getting heavy</span><span>140k</span>'));
-    assert.ok(cappedFromSnapHtml.includes('Starter (160k capped at 70% of 200k)'));
+    assert.ok(cappedFromSnapHtml.includes('Starter (70% of 200k window)'));
 
     // 5. #guide-key-heavy starts .hidden in index.html, reveals on render, hides on clearChartGuides
     const freshDom = createMonitorDom();
@@ -523,7 +531,7 @@ test('chart renders all 7 scenarios with plain-English How the chat grew labels 
     assert.equal(doc.getElementById('ctx-bar').style.width, '59%');
 
     dispatchPointer(keyHeavy, 'pointerover', { clientX: 40, clientY: 495 });
-    assert.ok(tip.innerHTML.includes('Starter (160k capped at 70% of 200k)'));
+    assert.ok(tip.innerHTML.includes('Starter (70% of 200k window)'));
 
     // Scenario 4: Single Obs -> 2 Obs
     app.render(makeSnapshot({
