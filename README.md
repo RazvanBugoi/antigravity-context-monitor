@@ -15,7 +15,8 @@ A lightweight, read-only Antigravity sidecar plugin that gives you a calm, plain
 - **Conditional `"Why it changed"` notes:** shows a single quiet explanation only on unusual turns — immediate post-`CHECKPOINT` compaction confirmation before the next reply arrives, manual `/compact` vs. automatic compaction, warm vs. cold mid-chat model switches (including Orchestrator handoffs), fast-memory cooldown pauses, or large media, parallel-batch, tool-output, or prompt jumps — and stays hidden during steady turns.
 - **Honest readings & steady live updates:** distinguishes unreadable conversation logs from brand-new empty chats, attributes parallel actions honestly when multiple distinct tools return together, aggregates nested subagents and swarm workers (`invoke_subagent`, `manage_subagents`, `.system_generated` helpers) without double-counting, and keeps keyboard focus and open hover popovers steady in place across live polls.
 - **`How the chat grew` chart & collapsible `Recent replies`:** stacked `Reused` vs. `New` token bars with click-to-jump step highlights, `Hide`/`Show` and `Show all` toggles, plain-English deltas, model-switch and compaction badges, and viewport-clamped hover/focus tooltips.
-- **Responsive WCAG AA themes, zero dependencies & 100% local:** container queries adapt cleanly down to narrow sidebars (`<330px`, `330–419px`, `420px+`) with automatic light/dark theme sync and `prefers-reduced-motion` support. Pure Node.js ESM + plain HTML/CSS/JS with incremental byte-offset reads (`O(new bytes)`), zero external dependencies, and zero network calls — reading only local `transcript.jsonl` files under `~/.gemini/*/brain/` and querying conversation titles via `agentapi`.
+- **In-app release checker & one-click updater:** checks GitHub Releases (`RazvanBugoi/antigravity-context-monitor`) in the background every 12 hours using conditional `ETag` requests — transcripts never leave your machine. When a newer stable release ships, a compact **Update** pill appears beside **Live**; one click downloads `context-monitor.zip`, verifies its `context-monitor.zip.sha256` checksum and archive safety in pure Node.js, applies the update atomically with rollback protection, and restarts the sidecar (or shows an OS-tailored copyable command for dirty Git checkouts or read-only folders). Set `CONTEXT_MONITOR_DISABLE_UPDATE_CHECK=1` to opt out of release checks completely.
+- **Responsive WCAG AA themes, zero dependencies & local transcripts:** container queries adapt cleanly down to narrow sidebars (`<330px`, `330–419px`, `420px+`) with automatic light/dark theme sync and `prefers-reduced-motion` support. Pure Node.js ESM + plain HTML/CSS/JS with incremental byte-offset reads (`O(new bytes)`) and zero external dependencies — reading only local `transcript.jsonl` files under `~/.gemini/*/brain/` and querying conversation titles via `agentapi`. Only public release metadata and verified GitHub Release assets for this repository are ever fetched (opt-out via `CONTEXT_MONITOR_DISABLE_UPDATE_CHECK=1`).
 
 ## Requirements
 
@@ -63,6 +64,16 @@ If you only want Context Monitor active in a single repository, clone or unzip i
 ```
 
 ## Updating
+
+### In-app one-click update (recommended)
+
+When a newer stable GitHub Release is available, a compact **Update** pill appears next to **Live** in the top bar:
+
+1. Click **Update** to inspect the version change (`vX.Y.Z → vA.B.C`) and release summary.
+2. Click **Update to vA.B.C** to download the official `context-monitor.zip`, verify its SHA-256 checksum (`context-monitor.zip.sha256`), apply the files safely in place (or run `git pull --ff-only` on a clean `main` Git checkout), and automatically reload the pane.
+3. Click **Not now** to hide the pill until a higher release ships. If your folder is a dirty/non-`main` Git checkout or read-only, the popover never writes files and gives you a copyable command for your OS instead.
+
+> **Privacy & opt-out:** Conversation transcripts stay 100% local and are never sent over the network. The background checker only contacts GitHub Releases for `RazvanBugoi/antigravity-context-monitor` every 12 hours and fails silently when offline. To disable release checks entirely, set `CONTEXT_MONITOR_DISABLE_UPDATE_CHECK=1` in your environment.
 
 ### Option 1: One-line install / update (no Git required)
 
@@ -124,7 +135,7 @@ Pull the latest changes directly inside the plugin folder:
 
 ## How It Works
 
-The plugin registers a single read-only sidecar ([`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs), [`sidecars/monitor/service.mjs`](sidecars/monitor/service.mjs), [`sidecars/monitor/parser.mjs`](sidecars/monitor/parser.mjs), and [`sidecars/monitor/compaction-learner.mjs`](sidecars/monitor/compaction-learner.mjs)) exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript file's `mtime`, size, inode, helper transcripts, and learned compaction-guide state, using incremental byte-offset reads so idle polling is near-zero overhead.
+The plugin registers a single sidecar ([`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs), [`sidecars/monitor/service.mjs`](sidecars/monitor/service.mjs), [`sidecars/monitor/parser.mjs`](sidecars/monitor/parser.mjs), [`sidecars/monitor/compaction-learner.mjs`](sidecars/monitor/compaction-learner.mjs), [`sidecars/monitor/updater.mjs`](sidecars/monitor/updater.mjs), and [`sidecars/monitor/updater-ui.js`](sidecars/monitor/updater-ui.js)) exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript file's `mtime`, size, inode, helper transcripts, learned compaction-guide state, and release-updater state, using incremental byte-offset reads so idle polling is near-zero overhead.
 
 ## License
 

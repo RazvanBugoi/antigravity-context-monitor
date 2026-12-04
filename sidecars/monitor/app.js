@@ -81,6 +81,10 @@
       'changeNote' in env
         ? env.changeNote
         : win.__ContextMonitorChangeNote ?? globalThis.__ContextMonitorChangeNote ?? null;
+    const updaterMod =
+      'updaterUi' in env
+        ? env.updaterUi
+        : win.__ContextMonitorUpdater ?? globalThis.__ContextMonitorUpdater ?? null;
 
     const $ = (id) => doc.getElementById(id);
     const params = new SearchParams(loc?.search || '');
@@ -95,6 +99,7 @@
     let lastSnap = null;
     let pollTimer = 0;
     let pollInFlight = false;
+    let repollQueued = false;
     let wasHidden = isHidden();
     let lastOk = 0;
     let consecutiveErrors = 0;
@@ -117,6 +122,28 @@
     const rowParts = new WeakMap();
 
     const getConvId = () => win.sidecar?.conversationId || params.get('conversationId') || '';
+
+    const updaterUi = updaterMod?.createUpdaterUi
+      ? updaterMod.createUpdaterUi({
+          window: win,
+          document: doc,
+          navigator: nav,
+          location: loc,
+          getFetch: () => (win.sidecar?.fetch ? win.sidecar.fetch.bind(win.sidecar) : fetchFn),
+          setTimeout: setT,
+          clearTimeout: clearT,
+          onOpen: hideTooltip,
+          onTriggerPoll: () => {
+            if (destroyed) return;
+            if (pollInFlight) {
+              repollQueued = true;
+              return;
+            }
+            poll();
+          },
+          onReload: env.onReload,
+        })
+      : null;
 
     // Keyed minimal-move DOM reconciliation: removes obsolete children first and only
     // calls insertBefore when a child is out of position, preserving hover and focus.
@@ -393,7 +420,7 @@
       }
 
       const target = eventEl?.closest?.('[data-tt]');
-      if (!target) {
+      if (!target || updaterUi?.isOpen?.()) {
         if (activeTip?.trigger === 'pointer') hideTooltip();
         return;
       }
@@ -434,6 +461,7 @@
 
     function onFocusIn(e) {
       if (restoringFocus) return;
+      if (updaterUi?.isOpen?.()) return;
       const eventEl = toElement(e.target);
       const target = eventEl?.closest?.('[data-tt]');
       if (!target) return;
@@ -453,7 +481,13 @@
     }
 
     function onKeyDown(e) {
-      if (e.key === 'Escape' && activeTip) hideTooltip();
+      if (e.key === 'Escape') {
+        if (updaterUi?.isOpen?.()) {
+          updaterUi.close(true);
+          return;
+        }
+        if (activeTip) hideTooltip();
+      }
     }
 
     // Chart <-> Step linking
@@ -961,6 +995,7 @@
       if (snap.pluginVersion) {
         $('plugin-version').textContent = `Context Monitor v${snap.pluginVersion}`;
       }
+      updaterUi?.sync?.(snap.update ?? null, snap.pluginVersion || '');
 
       const convId = snap.conversationId || getConvId();
       $('conv-title').textContent = snap.title || 'Current Conversation';
@@ -1162,6 +1197,7 @@
       if (fetchErr) {
         consecutiveErrors += 1;
         lastErr = fetchErr?.message || String(fetchErr || 'network error');
+        updaterUi?.notifyPollError?.();
         log.warn('[context-monitor] poll failed:', fetchErr);
       } else {
         try {
@@ -1183,6 +1219,11 @@
 
       pollInFlight = false;
       if (destroyed) return;
+      if (repollQueued) {
+        repollQueued = false;
+        poll();
+        return;
+      }
       if (isHidden()) {
         wasHidden = true;
         return;
@@ -1218,13 +1259,20 @@
       wakeIfVisible();
       if (isHidden()) {
         hideTooltip();
+        updaterUi?.close?.(false);
         return;
       }
+      updaterUi?.reposition?.();
       const resolved = resolveVisibleTipTarget();
       if (resolved) {
         const pos = activeTip.trigger === 'pointer' ? activeTip.pos : null;
         positionTooltip(pos?.x, pos?.y, resolved);
       }
+    }
+
+    function onScroll() {
+      hideTooltip();
+      updaterUi?.reposition?.();
     }
 
     function onResize() {
@@ -1244,7 +1292,7 @@
     doc.addEventListener('focusin', onFocusIn);
     doc.addEventListener('focusout', onFocusOut);
     doc.addEventListener('keydown', onKeyDown);
-    win.addEventListener('scroll', hideTooltip, true);
+    win.addEventListener('scroll', onScroll, true);
     chartWrapEl?.addEventListener('click', onChartClick);
     chartWrapEl?.addEventListener('keydown', onChartKeyDown);
     repliesToggleEl?.addEventListener('click', onRepliesToggleClick);
@@ -1269,6 +1317,7 @@
       clearInt(freshnessTimer);
       caf(resizeRaf);
       pollTimer = 0;
+      repollQueued = false;
       copyTimer = 0;
       highlightTimer = 0;
       freshnessTimer = 0;
@@ -1283,7 +1332,7 @@
       doc.removeEventListener('focusin', onFocusIn);
       doc.removeEventListener('focusout', onFocusOut);
       doc.removeEventListener('keydown', onKeyDown);
-      win.removeEventListener('scroll', hideTooltip, true);
+      win.removeEventListener('scroll', onScroll, true);
       chartWrapEl?.removeEventListener('click', onChartClick);
       chartWrapEl?.removeEventListener('keydown', onChartKeyDown);
       repliesToggleEl?.removeEventListener('click', onRepliesToggleClick);
@@ -1291,6 +1340,7 @@
       doc.removeEventListener('visibilitychange', wakeIfVisible);
       win.removeEventListener('focus', wakeIfVisible);
       win.removeEventListener('resize', onResize);
+      updaterUi?.destroy?.();
       hideTooltip();
     }
 

@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import {
   ID_RE,
   NO_CACHE,
+  STATIC_ROUTES,
   createMonitorService,
   findAppDataDirs,
   locateTranscript,
@@ -1114,6 +1115,113 @@ test('handleContext invalidates ETag for pendingCompaction checkpoints and prese
     assert.equal(snap3.compactionEvents, undefined);
     assert.equal(snap3.compactionGuide.sampleCount, 1);
     assert.equal(snap3.compactionGuide.observedCompactTokens, 500_000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('service exposes STATIC_ROUTES /updater-ui.js, folds update state into ETag across empty/active chats, and handles update API routes', async () => {
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    const pluginRoot = join(dir, 'plugin');
+    const convId = '99999999-9999-9999-9999-999999999999';
+    mkdirSync(join(appData, 'brain'), { recursive: true });
+    mkdirSync(join(pluginRoot, 'sidecars', 'monitor'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'context-monitor', version: '1.3.0' }));
+
+    // Default service leaves updater disabled/inert
+    const inertSvc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      appDataDirs: [appData],
+      getTitle: () => '',
+    });
+    assert.ok(Object.hasOwn(STATIC_ROUTES, '/updater-ui.js'));
+    const updaterAsset = inertSvc.handleStatic('/updater-ui.js');
+    assert.equal(updaterAsset.contentType, 'application/javascript; charset=utf-8');
+    assert.deepEqual(updaterAsset.headers, NO_CACHE);
+    assert.ok(updaterAsset.body.includes('__ContextMonitorUpdater'));
+    assert.equal(inertSvc.handleContext({ conversationId: convId }).update, null);
+    assert.equal(inertSvc.handleUpdateStatus().state, 'idle');
+    assert.equal(inertSvc.handleUpdateApply().ok, false);
+    assert.equal(inertSvc.handleUpdateDismiss({ version: '1.4.0' }).ok, false);
+
+    // Enabled service attaches update state on no_conversation, waiting_for_transcript, unreadable, and hasData, and invalidates ETag on update changes
+    let releaseReady = false;
+    const svc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      pluginRoot,
+      updaterStateDir: join(dir, 'sidecar_data'),
+      appDataDirs: [appData],
+      getTitle: () => 'Update Chat',
+      autoStartUpdater: false,
+      updateFetch: async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        async json() {
+          if (!releaseReady) {
+            return { tag_name: 'v1.3.0', draft: false, prerelease: false, assets: [] };
+          }
+          return {
+            tag_name: 'v1.4.0',
+            draft: false,
+            prerelease: false,
+            html_url: 'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/tag/v1.4.0',
+            body: 'Calm update',
+            assets: [
+              {
+                name: 'context-monitor.zip',
+                browser_download_url:
+                  'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/download/v1.4.0/context-monitor.zip',
+              },
+              {
+                name: 'context-monitor.zip.sha256',
+                browser_download_url:
+                  'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/download/v1.4.0/context-monitor.zip.sha256',
+              },
+            ],
+          };
+        },
+      }),
+    });
+
+    try {
+      // No conversation still includes update snapshot
+      const noConv = svc.handleContext({});
+      assert.equal(noConv.reason, 'no_conversation');
+      assert.equal(noConv.update.state, 'idle');
+
+      // Empty/waiting chat caches ETag then invalidates when update becomes available
+      const wait1 = svc.handleContext({ conversationId: convId });
+      assert.equal(wait1.reason, 'waiting_for_transcript');
+      assert.equal(wait1.update.state, 'idle');
+      assert.deepEqual(svc.handleContext({ conversationId: convId, etag: wait1.etag }), {
+        unchanged: true,
+        etag: wait1.etag,
+      });
+
+      releaseReady = true;
+      await svc.updater.checkNow();
+
+      const wait2 = svc.handleContext({ conversationId: convId, etag: wait1.etag });
+      assert.equal(wait2.unchanged, undefined);
+      assert.notEqual(wait2.etag, wait1.etag);
+      assert.equal(wait2.update.state, 'available');
+      assert.equal(wait2.update.latestVersion, '1.4.0');
+
+      // Dismissing version invalidates ETag immediately
+      const dismissed = svc.handleUpdateDismiss({ version: '1.4.0' });
+      assert.equal(dismissed.ok, true);
+      assert.equal(dismissed.update.dismissed, true);
+
+      const wait3 = svc.handleContext({ conversationId: convId, etag: wait2.etag });
+      assert.equal(wait3.unchanged, undefined);
+      assert.notEqual(wait3.etag, wait2.etag);
+      assert.equal(wait3.update.dismissed, true);
+    } finally {
+      svc.destroy();
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

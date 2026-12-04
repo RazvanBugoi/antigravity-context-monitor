@@ -1998,3 +1998,393 @@ test('active pendingCompaction suppresses heads-up banner and shows overshoot pe
     app.destroy();
   }
 });
+
+test('updater UI covers UPD-01, UPD-02, UPD-05, UPD-06, UPD-07: pill, clamped popover, tooltip hide, focus preservation, Escape, 8s fallback, reload on version bump, and clean destroy()', async () => {
+  const reloads = [];
+  const copiedValues = [];
+  let resolveLateApply;
+  const requests = [];
+
+  const updateAvailable = {
+    state: 'available',
+    currentVersion: '1.3.0',
+    latestVersion: '1.4.0',
+    releaseUrl: 'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/tag/v1.4.0',
+    releaseNotes: 'Adds verified one-click updater',
+    installMode: 'zip',
+    canAutoUpdate: true,
+    dismissed: false,
+    fallbackCommand: 'curl -fsSL -L https://example/cm.zip',
+    error: null,
+    checkedAt: '2026-12-04T09:00:00Z',
+  };
+
+  let nextSnap = { ...makeSnapshot({ pluginVersion: '1.3.0' }), update: updateAvailable, etag: 'u-1' };
+
+  const clock = createFakeClock();
+  const dom = createMonitorDom({
+    width: 300, // Narrow <330px pane (UPD-07)
+    height: 600,
+    measureRect: (el) => {
+      if (el.id === 'update-pill') return { left: 195, top: 12, width: 64, height: 22 };
+      if (el.id === 'update-popover') {
+        if (el.classList.contains('hidden')) return { left: 0, top: 0, width: 0, height: 0 };
+        return { left: 0, top: 0, width: 284, height: 180 };
+      }
+      if (el.id === 'cm-tooltip') {
+        if (el.classList.contains('hidden')) return { left: 0, top: 0, width: 0, height: 0 };
+        return { left: 0, top: 0, width: 200, height: 60 };
+      }
+      return { left: 20, top: 20, width: 60, height: 20 };
+    },
+  });
+  dom.window.navigator.clipboard = {
+    async writeText(val) {
+      copiedValues.push(val);
+    },
+  };
+
+  const fetchMock = async (url, init = {}) => {
+    requests.push({ url, method: init.method || 'GET' });
+    if (url.startsWith('/api/update/apply')) {
+      return new Promise((resolve) => {
+        resolveLateApply = resolve;
+      });
+    }
+    if (url.startsWith('/api/update/dismiss')) {
+      nextSnap = {
+        ...nextSnap,
+        update: { ...updateAvailable, dismissed: true },
+        etag: 'u-dismissed',
+      };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, update: nextSnap.update };
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return nextSnap;
+      },
+    };
+  };
+
+  const { api } = loadMonitorAppModule({
+    window: dom.window,
+    document: dom.document,
+    disableAutoBoot: true,
+    globals: { fetch: fetchMock, MutationObserver: dom.MutationObserver },
+  });
+
+  const app = api.createMonitorApp({
+    window: dom.window,
+    document: dom.document,
+    fetch: fetchMock,
+    getComputedStyle: () => ({ color: 'rgb(247, 247, 248)' }),
+    MutationObserver: dom.MutationObserver,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+    requestAnimationFrame: clock.requestAnimationFrame,
+    cancelAnimationFrame: clock.cancelAnimationFrame,
+    now: clock.now,
+    autoStart: true,
+    onReload: (v) => reloads.push(v),
+    console: { warn() {}, error() {}, log() {} },
+  });
+
+  try {
+    const doc = dom.document;
+    const pill = doc.getElementById('update-pill');
+    const pop = doc.getElementById('update-popover');
+    const tip = doc.getElementById('cm-tooltip');
+
+    await clock.flushMicrotasks();
+    // Footer uses updated honest local copy
+    assert.ok(doc.querySelector('.cm-footer').textContent.includes('Transcripts stay local'));
+
+    // UPD-01: Pill visible beside Live
+    assert.equal(pill.classList.contains('hidden'), false);
+    assert.equal(doc.getElementById('update-pill-text').textContent, 'Update');
+    assert.equal(doc.getElementById('live-text').textContent, 'Live');
+
+    // Open a tooltip first, then click #update-pill -> hides #cm-tooltip & clamps popover inside 300px viewport
+    dispatchPointer(doc.getElementById('ctx-limit'), 'pointerover', { clientX: 80, clientY: 90 });
+    assert.equal(tip.classList.contains('hidden'), false);
+
+    pill.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(tip.classList.contains('hidden'), true);
+    assert.equal(pop.classList.contains('hidden'), false);
+    assert.equal(pill.getAttribute('aria-expanded'), 'true');
+    assert.ok(pop.innerHTML.includes('v1.3.0 → v1.4.0'));
+    assert.ok(pop.innerHTML.includes('Update to v1.4.0'));
+
+    const popLeft = parseInt(pop.style.left, 10);
+    assert.ok(popLeft >= 8 && popLeft + 284 <= 300 - 8, `popover left=${popLeft} must clamp inside 300px pane`);
+
+    // Focus button inside popover -> survives live 1200ms poll without focus loss
+    const applyBtn = pop.querySelector('[data-upd-action="apply"]');
+    applyBtn.focus();
+    assert.equal(doc.activeElement, applyBtn);
+    await clock.advanceTime(1200);
+    assert.equal(doc.activeElement, applyBtn);
+
+    // Escape closes popover and returns focus to #update-pill
+    dispatchKey(doc, 'Escape');
+    assert.equal(pop.classList.contains('hidden'), true);
+    assert.equal(pill.getAttribute('aria-expanded'), 'false');
+    assert.equal(doc.activeElement, pill);
+
+    // Re-open and test outside click dismissal
+    pill.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(pop.classList.contains('hidden'), false);
+    doc.body.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(pop.classList.contains('hidden'), true);
+
+    // UPD-05: git_dirty disables 1-click button and shows copyable command
+    nextSnap = {
+      ...nextSnap,
+      update: {
+        ...updateAvailable,
+        installMode: 'git_dirty',
+        canAutoUpdate: false,
+        fallbackCommand: 'git -C "$HOME/.gemini/config/plugins/context-monitor" pull --ff-only',
+      },
+      etag: 'u-dirty',
+    };
+    await clock.advanceTime(1200);
+    pill.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(pop.querySelector('[data-upd-action="apply"]'), null);
+    const copyBtn = pop.querySelector('[data-upd-action="copy-cmd"]');
+    assert.ok(copyBtn);
+    copyBtn.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    await clock.flushMicrotasks();
+    assert.deepEqual(copiedValues, ['git -C "$HOME/.gemini/config/plugins/context-monitor" pull --ff-only']);
+    assert.equal(pop.querySelector('[data-upd-action="copy-cmd"]').textContent, 'Copied');
+    await clock.advanceTime(1500);
+    assert.equal(pop.querySelector('[data-upd-action="copy-cmd"]').textContent, 'Copy command');
+
+    // UPD-03: Restarting -> 8s fallback prompt, then version bump triggers reload
+    nextSnap = {
+      ...nextSnap,
+      update: { ...updateAvailable, state: 'restarting' },
+      etag: 'u-restarting',
+    };
+    await clock.advanceTime(1200);
+    assert.equal(doc.getElementById('update-pill-text').textContent, 'Restarting…');
+    assert.ok(pop.innerHTML.includes('Restarting Context Monitor'));
+
+    await clock.advanceTime(8000);
+    assert.ok(pop.innerHTML.includes('Reload Antigravity'));
+    assert.ok(pop.querySelector('[data-upd-action="reload"]'));
+    assert.deepEqual(reloads, []);
+
+    // Version changes from 1.3.0 -> 1.4.0 -> triggers automatic reload!
+    nextSnap = {
+      ...makeSnapshot({ pluginVersion: '1.4.0' }),
+      update: { ...updateAvailable, state: 'idle', latestVersion: null },
+      etag: 'u-v140',
+    };
+    await clock.advanceTime(1200);
+    assert.deepEqual(reloads, ['1.4.0']);
+
+    // Late fetch after destroy() is ignored and zero timers leak
+    nextSnap = { ...makeSnapshot({ pluginVersion: '1.4.0' }), update: updateAvailable, etag: 'u-late' };
+    await clock.advanceTime(1200);
+    pill.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    pop.querySelector('[data-upd-action="apply"]').dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+  } finally {
+    app.destroy();
+  }
+
+  assert.deepEqual(clock.pendingTimers(), { timeouts: 0, intervals: 0, rafs: 0 });
+  // Resolving late apply fetch after destroy() must not throw or resurrect timers
+  if (resolveLateApply) {
+    resolveLateApply({
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, update: { ...updateAvailable, state: 'restarting' } };
+      },
+    });
+    await clock.flushMicrotasks();
+  }
+  assert.deepEqual(clock.pendingTimers(), { timeouts: 0, intervals: 0, rafs: 0 });
+});
+
+test('updater UI guards focusin/scroll coordination, stale in-flight poll regression with queued repoll, and closed-popover 8s poll-error restart timeout', async () => {
+  const css = readFileSync(join(MONITOR_DIR, 'styles.css'), 'utf8');
+  assert.match(css, /\.update-pill\.is-busy\s+\.update-dot[\s\S]*@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.update-pill\.is-busy\s+\.update-dot/);
+
+  const updateAvailable = {
+    state: 'available',
+    currentVersion: '1.3.0',
+    latestVersion: '1.4.0',
+    releaseUrl: 'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/tag/v1.4.0',
+    releaseNotes: '',
+    installMode: 'zip',
+    canAutoUpdate: true,
+    dismissed: false,
+    fallbackCommand: 'curl -fsSL -L https://example/cm.zip',
+    error: null,
+    checkedAt: '2026-12-04T09:00:00Z',
+  };
+
+  let pillTop = 12;
+  const clock = createFakeClock();
+  const dom = createMonitorDom({
+    width: 340,
+    height: 600,
+    measureRect: (el) => {
+      if (el.id === 'update-pill') return { left: 210, top: pillTop, width: 64, height: 22 };
+      if (el.id === 'update-popover') {
+        return el.classList.contains('hidden')
+          ? { left: 0, top: 0, width: 0, height: 0 }
+          : { left: 0, top: 0, width: 280, height: 150 };
+      }
+      if (el.id === 'cm-tooltip') {
+        return el.classList.contains('hidden')
+          ? { left: 0, top: 0, width: 0, height: 0 }
+          : { left: 0, top: 0, width: 200, height: 60 };
+      }
+      return { left: 20, top: 20, width: 60, height: 20 };
+    },
+  });
+
+  let ctxCallCount = 0;
+  let resolveStaleInFlightPoll = null;
+  let failContextPolls = false;
+  let serverUpdateState = updateAvailable;
+
+  const fetchMock = async (url, init = {}) => {
+    if (url.startsWith('/api/update/apply') && init.method === 'POST') {
+      serverUpdateState = { ...updateAvailable, state: 'downloading' };
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, update: serverUpdateState };
+        },
+      };
+    }
+    ctxCallCount += 1;
+    if (failContextPolls) {
+      throw new Error('ECONNREFUSED');
+    }
+    // Second context poll stays in-flight while user triggers apply, then resolves with stale 'available'
+    if (ctxCallCount === 2) {
+      return new Promise((resolve) => {
+        resolveStaleInFlightPoll = resolve;
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ...makeSnapshot({ pluginVersion: '1.3.0' }),
+          update: serverUpdateState,
+          etag: `etag-${ctxCallCount}-${serverUpdateState.state}`,
+        };
+      },
+    };
+  };
+
+  const { api } = loadMonitorAppModule({
+    window: dom.window,
+    document: dom.document,
+    disableAutoBoot: true,
+    globals: { fetch: fetchMock, MutationObserver: dom.MutationObserver },
+  });
+
+  const app = api.createMonitorApp({
+    window: dom.window,
+    document: dom.document,
+    fetch: fetchMock,
+    getComputedStyle: () => ({ color: 'rgb(247, 247, 248)' }),
+    MutationObserver: dom.MutationObserver,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    setInterval: clock.setInterval,
+    clearInterval: clock.clearInterval,
+    requestAnimationFrame: clock.requestAnimationFrame,
+    cancelAnimationFrame: clock.cancelAnimationFrame,
+    now: clock.now,
+    autoStart: true,
+    console: { warn() {}, error() {}, log() {} },
+  });
+
+  try {
+    const doc = dom.document;
+    const pill = doc.getElementById('update-pill');
+    const pop = doc.getElementById('update-popover');
+    const tip = doc.getElementById('cm-tooltip');
+
+    await clock.flushMicrotasks();
+    assert.equal(ctxCallCount, 1);
+
+    // 1. Open popover -> focusin on [data-tt] must NOT open #cm-tooltip; scroll repositions popover
+    pill.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.equal(pop.classList.contains('hidden'), false);
+    assert.equal(pop.style.top, '40px'); // pillTop (12) + height (22) + gap (6)
+
+    doc.getElementById('ctx-limit').focus();
+    assert.equal(tip.classList.contains('hidden'), true);
+
+    pillTop = 36;
+    dispatchScroll(dom.window);
+    assert.equal(pop.style.top, '64px'); // 36 + 22 + 6
+
+    // 2. Advance 1200ms so poll #2 is in-flight, then click Apply while poll #2 is pending
+    await clock.advanceTime(1200);
+    assert.equal(ctxCallCount, 2);
+    assert.equal(typeof resolveStaleInFlightPoll, 'function');
+
+    pop.querySelector('[data-upd-action="apply"]').dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    await clock.flushMicrotasks();
+    assert.equal(doc.getElementById('update-pill-text').textContent, 'Downloading…');
+
+    // Now stale poll #2 resolves with pre-apply 'available' state -> UI must NOT regress and queued poll #3 fires!
+    serverUpdateState = { ...updateAvailable, state: 'installing' };
+    resolveStaleInFlightPoll({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          ...makeSnapshot({ pluginVersion: '1.3.0' }),
+          update: updateAvailable,
+          etag: 'etag-2-available',
+        };
+      },
+    });
+    await clock.flushMicrotasks(12);
+    assert.equal(ctxCallCount, 3, 'queued follow-up poll must run immediately after in-flight poll completes');
+    assert.equal(doc.getElementById('update-pill-text').textContent, 'Installing…');
+
+    // 3. Close popover, then sidecar exits early (polls fail before UI ever sees state: 'restarting')
+    dispatchKey(doc, 'Escape');
+    assert.equal(pop.classList.contains('hidden'), true);
+    failContextPolls = true;
+    await clock.advanceTime(1200); // poll fails -> arms 8s restart fallback timer
+    assert.equal(pill.classList.contains('is-busy'), true);
+
+    await clock.advanceTime(8000); // 8s timer fires while popover is closed
+    assert.equal(doc.getElementById('update-pill-text').textContent, 'Reload');
+    assert.equal(pill.classList.contains('is-busy'), false);
+
+    // Re-opening popover shows calm reload prompt + Reload pane button
+    pill.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+    assert.ok(pop.innerHTML.includes('Reload Antigravity'));
+    assert.ok(pop.querySelector('[data-upd-action="reload"]'));
+  } finally {
+    app.destroy();
+  }
+
+  assert.deepEqual(clock.pendingTimers(), { timeouts: 0, intervals: 0, rafs: 0 });
+});

@@ -84,6 +84,8 @@ jobs:
              sidecars/monitor/sidecar.json \
              sidecars/monitor/styles.css \
              sidecars/monitor/ui-utils.js \
+             sidecars/monitor/updater-ui.js \
+             sidecars/monitor/updater.mjs \
              "$PKG/sidecars/monitor/"
           (cd "$STAGE" && zip -r "$GITHUB_WORKSPACE/context-monitor.zip" context-monitor)
           sha256sum context-monitor.zip > context-monitor.zip.sha256

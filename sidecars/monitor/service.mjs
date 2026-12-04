@@ -8,7 +8,7 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ID_RE,
@@ -18,6 +18,7 @@ import {
   parseTranscriptIncremental,
 } from './parser.mjs';
 import { createCompactionLearner } from './compaction-learner.mjs';
+import { createDisabledUpdateSnapshot, createUpdater } from './updater.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export { ID_RE };
@@ -27,9 +28,10 @@ const TITLE_RETRY_MS = 15_000;
 const MAX_TITLE_CACHE = 128;
 const HELPER_TRUNCATED_SYM = Symbol.for('contextMonitor.helperTruncated');
 
-const STATIC_ROUTES = {
+export const STATIC_ROUTES = {
   '/styles.css': ['styles.css', 'text/css; charset=utf-8'],
   '/ui-utils.js': ['ui-utils.js', 'application/javascript; charset=utf-8'],
+  '/updater-ui.js': ['updater-ui.js', 'application/javascript; charset=utf-8'],
   '/heads-up.js': ['heads-up.js', 'application/javascript; charset=utf-8'],
   '/change-note.js': ['change-note.js', 'application/javascript; charset=utf-8'],
   '/chart-guides.js': ['chart-guides.js', 'application/javascript; charset=utf-8'],
@@ -255,6 +257,40 @@ export function createMonitorService(options = {}) {
       fsOps: options.helperFsOps,
     });
 
+  let updater = options.updater || null;
+  let ownsUpdater = false;
+  if (!updater && (options.enableUpdateCheck === true || typeof options.updateFetch === 'function')) {
+    const pluginRoot = options.pluginRoot || resolve(baseDir, '..', '..');
+    updater = createUpdater({
+      currentVersion: pluginVersion,
+      pluginRoot,
+      stateDir: options.updaterStateDir ?? options.executableDataDir,
+      fetch: options.updateFetch,
+      execGit: options.updateExecGit,
+      fsOps: options.updateFsOps,
+      isWritable: options.updateIsWritable,
+      platform: options.platform,
+      homeDir: options.homeDir,
+      exitFn: options.updateExitFn,
+      setTimeout: options.setTimeout,
+      clearTimeout: options.clearTimeout,
+      setInterval: options.setInterval,
+      clearInterval: options.clearInterval,
+      now: options.now,
+      checkIntervalMs: options.updateCheckIntervalMs,
+      initialDelayMs: options.updateInitialDelayMs,
+      exitDelayMs: options.updateExitDelayMs,
+      zipLimits: options.updateZipLimits,
+    });
+    ownsUpdater = true;
+    if (options.autoStartUpdater !== false) {
+      updater.start();
+    }
+  }
+
+  const getUpdateSnapshot = () => (updater ? updater.getSnapshot() : null);
+  const getUpdateSig = () => (updater ? updater.getSignature() : 'none');
+
   function handlePage() {
     const html = readFileSync(join(baseDir, 'index.html'), 'utf-8').replaceAll(
       '{{VERSION}}',
@@ -278,6 +314,8 @@ export function createMonitorService(options = {}) {
   }
 
   function handleContext(data = {}) {
+    const update = getUpdateSnapshot();
+    const updateSig = getUpdateSig();
     const convId = String(data?.conversationId || getDefaultConversationId() || '').trim();
     if (!convId || !ID_RE.test(convId)) {
       return {
@@ -286,6 +324,7 @@ export function createMonitorService(options = {}) {
         hasData: false,
         reason: 'no_conversation',
         compactionGuide: null,
+        update,
       };
     }
 
@@ -303,11 +342,12 @@ export function createMonitorService(options = {}) {
         errorCode: located.errorCode || 'EIO',
         errorMessage: located.errorMessage || 'Unable to read conversation log',
         compactionGuide: null,
+        update,
       };
     }
 
     if (located.status === 'missing' || !located.path) {
-      const etag = `${pluginVersion}|${convId}|empty|${title}`;
+      const etag = `${pluginVersion}|${convId}|empty|${title}|${updateSig}`;
       if (data?.etag && data.etag === etag) return { unchanged: true, etag };
       return {
         conversationId: convId,
@@ -316,13 +356,14 @@ export function createMonitorService(options = {}) {
         hasData: false,
         reason: 'waiting_for_transcript',
         compactionGuide: null,
+        update,
         etag,
       };
     }
 
     const snap = parseTranscriptIncremental(located.path, parseCache);
     if (snap === null) {
-      const etag = `${pluginVersion}|${convId}|empty|${title}`;
+      const etag = `${pluginVersion}|${convId}|empty|${title}|${updateSig}`;
       if (data?.etag && data.etag === etag) return { unchanged: true, etag };
       return {
         conversationId: convId,
@@ -331,6 +372,7 @@ export function createMonitorService(options = {}) {
         hasData: false,
         reason: 'waiting_for_transcript',
         compactionGuide: null,
+        update,
         etag,
       };
     }
@@ -345,6 +387,7 @@ export function createMonitorService(options = {}) {
         errorCode: snap.errorCode || 'EIO',
         errorMessage: snap.errorMessage || 'Unable to read conversation log',
         compactionGuide: null,
+        update,
       };
     }
 
@@ -403,7 +446,7 @@ export function createMonitorService(options = {}) {
       ? `${compactionGuide.scanState}:${compactionGuide.observedCompactTokens ?? 'none'}:${compactionGuide.sampleCount}:${compactionGuide.heavyAt}:${compactionGuide.heavyBasis}`
       : 'none';
 
-    const etag = `${pluginVersion}|${convId}|${snap.sig}|${title}|${sub.sigPart}|${guideSig}`;
+    const etag = `${pluginVersion}|${convId}|${snap.sig}|${title}|${sub.sigPart}|${guideSig}|${updateSig}`;
     if (data?.etag && data.etag === etag) {
       return { unchanged: true, etag };
     }
@@ -415,9 +458,41 @@ export function createMonitorService(options = {}) {
       etag,
       subagents: sub.summary,
       compactionGuide,
+      update,
       ...publicSnap,
       ...(publicSnap.hasData ? {} : { reason: 'waiting_for_first_turn' }),
     };
+  }
+
+  function handleUpdateStatus() {
+    return updater ? updater.getSnapshot() : createDisabledUpdateSnapshot(pluginVersion);
+  }
+
+  function handleUpdateApply() {
+    if (!updater) {
+      return {
+        ok: false,
+        error: 'Update checks are disabled.',
+        update: createDisabledUpdateSnapshot(pluginVersion),
+      };
+    }
+    return updater.applyUpdate();
+  }
+
+  function handleUpdateDismiss(data = {}) {
+    if (!updater) {
+      return {
+        ok: false,
+        update: createDisabledUpdateSnapshot(pluginVersion),
+      };
+    }
+    return updater.dismiss(data?.version);
+  }
+
+  function destroy() {
+    if (ownsUpdater) {
+      updater?.stop?.();
+    }
   }
 
   return {
@@ -425,6 +500,11 @@ export function createMonitorService(options = {}) {
     handlePage,
     handleStatic,
     handleContext,
+    handleUpdateStatus,
+    handleUpdateApply,
+    handleUpdateDismiss,
+    destroy,
+    updater,
     whenScanReady: () => compactionLearner.whenReady(),
   };
 }

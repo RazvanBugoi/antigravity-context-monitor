@@ -5,14 +5,18 @@ import {
   chmodSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateRawSync } from 'node:zlib';
 import { NO_CACHE, createMonitorService } from '../service.mjs';
+import { computeCrc32 } from '../updater.mjs';
 import {
   createFakeClock,
   createMonitorDom,
@@ -707,6 +711,274 @@ test('integration: unreadable->recovered main transcript clears ETag and unreada
         // Ignore cleanup errors.
       }
     }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function buildIntegrationZip(version) {
+  const files = [
+    ['context-monitor/plugin.json', JSON.stringify({ name: 'context-monitor', version }, null, 2)],
+    ['context-monitor/README.md', `# Context Monitor v${version}\n`],
+    ['context-monitor/sidecars/monitor/package.json', JSON.stringify({ name: 'context_monitor', version, type: 'module' })],
+    ['context-monitor/sidecars/monitor/main.mjs', `// main v${version}\n`],
+    ['context-monitor/sidecars/monitor/service.mjs', `// service v${version}\n`],
+    ['context-monitor/sidecars/monitor/index.html', `<!doctype html><title>v${version}</title>\n`],
+  ];
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const [name, content] of files) {
+    const nameBuf = Buffer.from(name, 'utf8');
+    const raw = Buffer.from(content, 'utf8');
+    const comp = deflateRawSync(raw);
+    const crc = computeCrc32(raw);
+
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0);
+    lh.writeUInt16LE(20, 4);
+    lh.writeUInt16LE(8, 8);
+    lh.writeUInt32LE(crc, 14);
+    lh.writeUInt32LE(comp.length, 18);
+    lh.writeUInt32LE(raw.length, 22);
+    lh.writeUInt16LE(nameBuf.length, 26);
+    localParts.push(lh, nameBuf, comp);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE((3 << 8) | 20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(8, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(comp.length, 20);
+    cd.writeUInt32LE(raw.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE((0o100644 << 16) >>> 0, 38);
+    cd.writeUInt32LE(offset, 42);
+    centralParts.push(cd, nameBuf);
+    offset += lh.length + nameBuf.length + comp.length;
+  }
+  const cdBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  const zipBuf = Buffer.concat([...localParts, cdBuf, eocd]);
+  const shaHex = createHash('sha256').update(zipBuf).digest('hex');
+  return { zipBuf, shaText: `${shaHex}  context-monitor.zip\n` };
+}
+
+test('integration: end-to-end release updater via service -> app UI (UPD-01, UPD-03, UPD-04, UPD-06)', async () => {
+  const dir = makeTempDir();
+  try {
+    const appData = join(dir, 'antigravity');
+    const pluginRoot = join(dir, 'plugin');
+    const stateDir = join(dir, 'sidecar_data');
+    const convId = 'dddd0000-0000-0000-0000-000000000001';
+    mkdirSync(join(appData, 'brain'), { recursive: true });
+    mkdirSync(join(pluginRoot, 'sidecars', 'monitor'), { recursive: true });
+    writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'context-monitor', version: '1.3.0' }));
+    writeFileSync(join(pluginRoot, 'README.md'), '# v1.3.0\n');
+    writeFileSync(join(pluginRoot, 'sidecars', 'monitor', 'package.json'), JSON.stringify({ name: 'context_monitor', version: '1.3.0' }));
+    writeFileSync(join(pluginRoot, 'sidecars', 'monitor', 'main.mjs'), '// v1.3.0\n');
+    writeFileSync(join(pluginRoot, 'sidecars', 'monitor', 'service.mjs'), '// v1.3.0\n');
+    writeFileSync(join(pluginRoot, 'sidecars', 'monitor', 'index.html'), '<!doctype html>\n');
+
+    const { zipBuf, shaText } = buildIntegrationZip('1.4.0');
+    let serveTampered = false;
+    let simulatedRestartedVersion = null;
+    const exitCodes = [];
+    const reloads = [];
+
+    const clock = createFakeClock(Date.parse('2026-12-04T10:00:00Z'));
+    const svc = createMonitorService({
+      baseDir: MONITOR_DIR,
+      pluginRoot,
+      updaterStateDir: stateDir,
+      appDataDirs: [appData],
+      getTitle: () => 'Updater E2E Chat',
+      autoStartUpdater: false,
+      updateExitFn: (code) => {
+        exitCodes.push(code);
+        simulatedRestartedVersion = '1.4.0';
+      },
+      updateExitDelayMs: 200,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      now: clock.now,
+      updateFetch: async (url) => {
+        if (url.includes('/releases/latest')) {
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => null },
+            async json() {
+              return {
+                tag_name: 'v1.4.0',
+                draft: false,
+                prerelease: false,
+                html_url: 'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/tag/v1.4.0',
+                body: '- Verified one-click update',
+                assets: [
+                  {
+                    name: 'context-monitor.zip',
+                    browser_download_url:
+                      'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/download/v1.4.0/context-monitor.zip',
+                  },
+                  {
+                    name: 'context-monitor.zip.sha256',
+                    browser_download_url:
+                      'https://github.com/RazvanBugoi/antigravity-context-monitor/releases/download/v1.4.0/context-monitor.zip.sha256',
+                  },
+                ],
+              };
+            },
+          };
+        }
+        if (url.endsWith('.zip')) {
+          const buf = serveTampered ? Buffer.from('bad-zip') : zipBuf;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => String(buf.length) },
+            async arrayBuffer() {
+              return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            },
+          };
+        }
+        if (url.endsWith('.sha256')) {
+          const buf = Buffer.from(shaText, 'utf8');
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => String(buf.length) },
+            async arrayBuffer() {
+              return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+            },
+          };
+        }
+        return { ok: false, status: 404, headers: { get: () => null } };
+      },
+    });
+
+    await svc.whenScanReady();
+    await svc.updater.checkNow();
+
+    const dom = createMonitorDom({
+      width: 360,
+      height: 640,
+      measureRect: (el) => {
+        if (el.id === 'update-pill') return { left: 230, top: 12, width: 64, height: 22 };
+        if (el.id === 'update-popover') {
+          return el.classList.contains('hidden')
+            ? { left: 0, top: 0, width: 0, height: 0 }
+            : { left: 0, top: 0, width: 296, height: 180 };
+        }
+        return { left: 20, top: 20, width: 60, height: 20 };
+      },
+    });
+    dom.window.sidecar = { conversationId: convId };
+
+    const fetchBridge = async (url, init = {}) => {
+      const parsed = new URL(url, 'http://127.0.0.1');
+      if (parsed.pathname === '/api/update/apply' && init.method === 'POST') {
+        const res = svc.handleUpdateApply();
+        return { ok: true, status: 200, async json() { return res; } };
+      }
+      if (parsed.pathname === '/api/update/dismiss' && init.method === 'POST') {
+        const body = init.body ? JSON.parse(init.body) : { version: parsed.searchParams.get('version') };
+        const res = svc.handleUpdateDismiss(body);
+        return { ok: true, status: 200, async json() { return res; } };
+      }
+      const query = {
+        conversationId: parsed.searchParams.get('conversationId') || '',
+        etag: parsed.searchParams.get('etag') || '',
+      };
+      const payload = simulatedRestartedVersion
+        ? {
+            conversationId: convId,
+            pluginVersion: simulatedRestartedVersion,
+            hasData: false,
+            reason: 'waiting_for_transcript',
+            compactionGuide: null,
+            update: { state: 'idle', currentVersion: simulatedRestartedVersion, latestVersion: null },
+            etag: `${simulatedRestartedVersion}|${convId}|empty`,
+          }
+        : svc.handleContext(query);
+      return { ok: true, status: 200, async json() { return payload; } };
+    };
+
+    const { api } = loadMonitorAppModule({
+      window: dom.window,
+      document: dom.document,
+      disableAutoBoot: true,
+      globals: { fetch: fetchBridge, MutationObserver: dom.MutationObserver },
+    });
+
+    const app = api.createMonitorApp({
+      window: dom.window,
+      document: dom.document,
+      fetch: fetchBridge,
+      getComputedStyle: () => ({ color: 'rgb(247, 247, 248)' }),
+      MutationObserver: dom.MutationObserver,
+      setTimeout: clock.setTimeout,
+      clearTimeout: clock.clearTimeout,
+      setInterval: clock.setInterval,
+      clearInterval: clock.clearInterval,
+      requestAnimationFrame: clock.requestAnimationFrame,
+      cancelAnimationFrame: clock.cancelAnimationFrame,
+      now: clock.now,
+      autoStart: true,
+      onReload: (ver) => reloads.push(ver),
+      console: { warn() {}, error() {}, log() {} },
+    });
+
+    try {
+      const doc = dom.document;
+      const pill = doc.getElementById('update-pill');
+      const pop = doc.getElementById('update-popover');
+
+      // 1. UPD-01: Update pill appears even while chat is waiting for first reply
+      await clock.flushMicrotasks();
+      assert.equal(doc.getElementById('empty-state').classList.contains('hidden'), false);
+      assert.equal(pill.classList.contains('hidden'), false);
+
+      // 2. UPD-04: Tampered download fails SHA-256, leaves pluginRoot untouched, shows Try again + fallback command
+      serveTampered = true;
+      pill.dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+      pop.querySelector('[data-upd-action="apply"]').dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+      await clock.flushMicrotasks(12);
+      await svc.updater.whenApplySettled();
+      await clock.flushMicrotasks(12);
+      await clock.advanceTime(1200);
+      assert.equal(pop.classList.contains('hidden'), false, 'popover stays open after clicking apply');
+      assert.equal(doc.getElementById('update-pill-text').textContent, 'Update failed');
+      assert.ok(pop.innerHTML.includes('SHA-256'));
+      assert.ok(pop.querySelector('[data-upd-action="apply"]').textContent.includes('Try again'));
+      assert.ok(pop.querySelector('[data-upd-action="copy-cmd"]'));
+      assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '1.3.0');
+
+      // 3. UPD-03: Retry with valid ZIP -> installs v1.4.0 on disk -> triggers exitFn(0) -> next poll reloads UI
+      serveTampered = false;
+      pop.querySelector('[data-upd-action="apply"]').dispatchEvent(new dom.DomEvent('click', { bubbles: true }));
+      await clock.flushMicrotasks(12);
+      await svc.updater.whenApplySettled();
+      await clock.flushMicrotasks(12);
+      await clock.advanceTime(200); // fires exitFn(0) -> simulatedRestartedVersion = '1.4.0'
+      assert.deepEqual(exitCodes, [0]);
+      assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '1.4.0');
+
+      await clock.advanceTime(1200); // poll observes pluginVersion '1.4.0' -> reloads pane!
+      assert.deepEqual(reloads, ['1.4.0']);
+    } finally {
+      app.destroy();
+      svc.destroy();
+    }
+    assert.deepEqual(clock.pendingTimers(), { timeouts: 0, intervals: 0, rafs: 0 });
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

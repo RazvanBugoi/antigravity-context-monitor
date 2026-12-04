@@ -9,13 +9,14 @@
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
-import { createMonitorService } from './service.mjs';
+import { STATIC_ROUTES, createMonitorService } from './service.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = new SidecarApp();
 const service = createMonitorService({
   baseDir: __dirname,
   getDefaultConversationId: () => app.config?.conversationId,
+  enableUpdateCheck: process.env.CONTEXT_MONITOR_DISABLE_UPDATE_CHECK !== '1',
 });
 
 app.page('/', () => {
@@ -26,15 +27,7 @@ app.page('/', () => {
   });
 });
 
-for (const route of [
-  '/styles.css',
-  '/ui-utils.js',
-  '/heads-up.js',
-  '/change-note.js',
-  '/chart-guides.js',
-  '/calm-summary.js',
-  '/app.js',
-]) {
+for (const route of Object.keys(STATIC_ROUTES)) {
   app.api(
     route,
     () => {
@@ -49,5 +42,8 @@ for (const route of [
 }
 
 app.api('/api/context', (data) => service.handleContext(data), 'GET');
+app.api('/api/update', () => service.handleUpdateStatus(), 'GET');
+app.api('/api/update/apply', () => service.handleUpdateApply(), 'POST');
+app.api('/api/update/dismiss', (data) => service.handleUpdateDismiss(data), 'POST');
 
 app.run();

@@ -7,6 +7,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const MONITOR_DIR = dirname(__dirname);
 const INDEX_HTML_PATH = join(MONITOR_DIR, 'index.html');
 const UI_UTILS_JS_PATH = join(MONITOR_DIR, 'ui-utils.js');
+const UPDATER_UI_JS_PATH = join(MONITOR_DIR, 'updater-ui.js');
 const HEADS_UP_JS_PATH = join(MONITOR_DIR, 'heads-up.js');
 const CHANGE_NOTE_JS_PATH = join(MONITOR_DIR, 'change-note.js');
 const CHART_GUIDES_JS_PATH = join(MONITOR_DIR, 'chart-guides.js');
@@ -950,6 +951,15 @@ class DomElement extends DomNode {
     this._value = String(v ?? '');
   }
 
+  get disabled() {
+    return this.hasAttribute('disabled');
+  }
+
+  set disabled(val) {
+    if (val) this.setAttribute('disabled', '');
+    else this.removeAttribute('disabled');
+  }
+
   get textContent() {
     return this.childNodes.map((c) => c.textContent).join('');
   }
@@ -1164,7 +1174,7 @@ class DomWindow extends DomEventTarget {
     super();
     this.innerWidth = width;
     this.innerHeight = height;
-    this.location = { search };
+    this.location = { search, reload() {} };
     this.navigator = { clipboard: null };
     this.sidecar = null;
     this.document = null;
@@ -1352,6 +1362,7 @@ export function createMonitorDom(options = {}) {
 
 export function loadMonitorAppModule({ window, document, disableAutoBoot = true, globals = {} } = {}) {
   const utilsCode = readFileSync(UI_UTILS_JS_PATH, 'utf8');
+  const updaterUiCode = readFileSync(UPDATER_UI_JS_PATH, 'utf8');
   const headsUpCode = readFileSync(HEADS_UP_JS_PATH, 'utf8');
   const changeNoteCode = readFileSync(CHANGE_NOTE_JS_PATH, 'utf8');
   const guidesCode = readFileSync(CHART_GUIDES_JS_PATH, 'utf8');
@@ -1376,6 +1387,7 @@ export function loadMonitorAppModule({ window, document, disableAutoBoot = true,
   sandbox.globalThis = sandbox;
   const ctx = vm.createContext(sandbox);
   vm.runInContext(utilsCode, ctx, { filename: UI_UTILS_JS_PATH });
+  vm.runInContext(updaterUiCode, ctx, { filename: UPDATER_UI_JS_PATH });
   vm.runInContext(headsUpCode, ctx, { filename: HEADS_UP_JS_PATH });
   vm.runInContext(changeNoteCode, ctx, { filename: CHANGE_NOTE_JS_PATH });
   vm.runInContext(guidesCode, ctx, { filename: CHART_GUIDES_JS_PATH });
@@ -1385,6 +1397,7 @@ export function loadMonitorAppModule({ window, document, disableAutoBoot = true,
     context: ctx,
     api: ctx.__ContextMonitorApp,
     uiUtils: ctx.__ContextMonitorUiUtils,
+    updaterUi: ctx.__ContextMonitorUpdater,
     headsUp: ctx.__ContextMonitorHeadsUp,
     changeNote: ctx.__ContextMonitorChangeNote,
     chartGuides: ctx.__ContextMonitorChartGuides,

@@ -13,10 +13,23 @@
       <div class="topbar-left">
         <div class="title-row">
           <h1 id="conv-title" class="conv-title">Current Conversation</h1>
-          <span id="live-pill" class="live-pill" title="Updates automatically">
-            <span class="dot" aria-hidden="true"></span>
-            <span id="live-text">Live</span>
-          </span>
+          <div class="header-pills">
+            <button
+              id="update-pill"
+              class="update-pill hidden"
+              type="button"
+              aria-haspopup="dialog"
+              aria-expanded="false"
+              aria-controls="update-popover"
+            >
+              <span class="update-dot" aria-hidden="true"></span>
+              <span id="update-pill-text">Update</span>
+            </button>
+            <span id="live-pill" class="live-pill" title="Updates automatically">
+              <span class="dot" aria-hidden="true"></span>
+              <span id="live-text">Live</span>
+            </span>
+          </div>
         </div>
         <div class="meta-row">
           <span id="model-badge" class="badge">—</span>
@@ -176,13 +189,20 @@
 
     <footer class="cm-footer muted small">
       <span id="plugin-version">Context Monitor</span>
-      <span>100% local · <a href="https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest" target="_blank" rel="noopener noreferrer">Releases ↗</a></span>
+      <span>Transcripts stay local · <a href="https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest" target="_blank" rel="noopener noreferrer">Releases ↗</a></span>
     </footer>
   </main>
 
   <div id="cm-tooltip" class="cm-tooltip hidden" role="tooltip"></div>
+  <section
+    id="update-popover"
+    class="update-popover hidden"
+    role="dialog"
+    aria-labelledby="update-popover-title"
+  ></section>
 
   <script src="/ui-utils.js?v={{VERSION}}"></script>
+  <script src="/updater-ui.js?v={{VERSION}}"></script>
   <script src="/heads-up.js?v={{VERSION}}"></script>
   <script src="/change-note.js?v={{VERSION}}"></script>
   <script src="/chart-guides.js?v={{VERSION}}"></script>
