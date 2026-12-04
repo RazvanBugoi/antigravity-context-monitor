@@ -1,83 +1,113 @@
-# Context Monitor for Antigravity
-
-A lightweight, read-only Antigravity sidecar plugin that gives you a calm, plain-English view of **chat space**, **fast-memory warmth**, **why sudden changes happened**, and **learned auto-compaction warnings** in real time for whichever conversation you are currently viewing.
-
 <p align="center">
-  <img src="assets/screenshot-dark.png" alt="Context Monitor side pane — Dark Theme" width="340" />
-  &nbsp;&nbsp;
-  <img src="assets/screenshot-light.png" alt="Context Monitor side pane — Light Theme" width="340" />
+  <img src="assets/logo.svg" alt="Context Monitor logo" width="76" height="76" />
 </p>
 
-## Features
+<h1 align="center">Context Monitor for Antigravity</h1>
 
-- **Unified calm summary (`Chat space` & `Fast memory`):** leads with plain-English fullness tiers (`Plenty of room`, `Past halfway`, `Getting full`, `Getting close to compact`, `Nearly full`, `Over window`), an effective-window progress bar aligned with Antigravity's `512k` Gemini ceiling (with clean `>100%` overshoot display when a single step vaults past the window), remaining headroom and estimated replies left, plus model-family fast-memory warmth (live 5-minute countdown for Claude, 5-minute warm / 30-minute cooling for Gemini, 5-minute warm / 10-minute cooling for OpenAI, 5-minute warm for other models, Turn 1 `First reply` state, reuse summary, and compact session output, media, and helper totals).
-- **Early `75%` auto-compaction heads-up & learned chart guides:** a fast, capped, strictly read-only startup scan (scaled for Antigravity's unlimited local history) plus live session tracking learns each model's observed auto-compaction mark as the median pre-compaction context size across genuine automatic compactions — pooling thinking-effort variants (e.g. `high` / `xhigh` / `medium`) while excluding manual `/compact`, cross-model switches, and browser checkpoints without guessing unpublished thresholds. Renders an always-on amber **Getting heavy** guide (`70%` window starter capped at `360k` -> `75%` of observed auto-compact), a conditional coral/red **Auto-compact (observed)** guide, and a calm early heads-up banner with `/compact` vs. fresh-chat guidance once learned models reach `75%`.
-- **Conditional `"Why it changed"` notes:** shows a single quiet explanation only on unusual turns — immediate post-`CHECKPOINT` compaction confirmation before the next reply arrives, manual `/compact` vs. automatic compaction, warm vs. cold mid-chat model switches (including Orchestrator handoffs), fast-memory cooldown pauses, or large media, parallel-batch, tool-output, or prompt jumps — and stays hidden during steady turns.
-- **Honest readings & steady live updates:** distinguishes unreadable conversation logs from brand-new empty chats, attributes parallel actions honestly when multiple distinct tools return together, aggregates nested subagents and swarm workers (`invoke_subagent`, `manage_subagents`, `.system_generated` helpers) without double-counting, and keeps keyboard focus and open hover popovers steady in place across live polls.
-- **`How the chat grew` chart & collapsible `Recent replies`:** stacked `Reused` vs. `New` token bars with click-to-jump step highlights, `Hide`/`Show` and `Show all` toggles, plain-English deltas, model-switch and compaction badges, and viewport-clamped hover/focus tooltips.
-- **In-app release checker & one-click updater:** checks GitHub Releases (`RazvanBugoi/antigravity-context-monitor`) in the background every 12 hours using conditional `ETag` requests — transcripts never leave your machine. When a newer stable release ships, a compact **Update** pill appears beside **Live**; one click downloads `context-monitor.zip`, verifies its `context-monitor.zip.sha256` checksum and archive safety in pure Node.js, applies the update atomically with rollback protection, and restarts the sidecar (or shows an OS-tailored copyable command for dirty Git checkouts or read-only folders). Set `CONTEXT_MONITOR_DISABLE_UPDATE_CHECK=1` to opt out of release checks completely.
-- **Responsive WCAG AA themes, zero dependencies & local transcripts:** container queries adapt cleanly down to narrow sidebars (`<330px`, `330–419px`, `420px+`) with automatic light/dark theme sync and `prefers-reduced-motion` support. Pure Node.js ESM + plain HTML/CSS/JS with incremental byte-offset reads (`O(new bytes)`) and zero external dependencies — reading only local `transcript.jsonl` files under `~/.gemini/*/brain/` and querying conversation titles via `agentapi`. Only public release metadata and verified GitHub Release assets for this repository are ever fetched (opt-out via `CONTEXT_MONITOR_DISABLE_UPDATE_CHECK=1`).
+<p align="center">
+  A calm, read-only side pane for <strong>Google Antigravity</strong> that tracks <strong>chat space</strong>, <strong>fast-memory warmth</strong>, <strong>why sudden jumps happened</strong>, and <strong>learned auto-compaction warnings</strong> in real time — automatically following whichever conversation you have open.
+</p>
 
-## Requirements
+<p align="center">
+  <a href="https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest">
+    <img src="https://img.shields.io/github/v/release/RazvanBugoi/antigravity-context-monitor?style=flat-square&color=4F8FF7&label=release" alt="Latest release" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/RazvanBugoi/antigravity-context-monitor?style=flat-square&color=34C759" alt="MIT License" />
+  </a>
+  <img src="https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square" alt="Node.js 18+" />
+  <img src="https://img.shields.io/badge/dependencies-zero-4F8FF7?style=flat-square" alt="Zero dependencies" />
+  <img src="https://img.shields.io/badge/transcripts-100%25%20local-248D42?style=flat-square" alt="100% local transcripts" />
+</p>
 
-- **Google Antigravity** (with sidecar plugin support)
-- **Node.js 18+** available on `PATH` (no `npm install` required)
+<p align="center">
+  <a href="#why-context-monitor">Features</a> ·
+  <a href="#one-click-in-app-updates">In-App Updates</a> ·
+  <a href="#quick-install">Quick Install</a> ·
+  <a href="#privacy--opt-out">Privacy</a> ·
+  <a href="#how-it-works">How It Works</a>
+</p>
 
-## Installation
+---
 
-*(Tip: for the fastest install or upgrade without Git, see the [one-line command](#option-1-one-line-install--update-no-git-required) below.)*
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshot-dark.png" alt="Context Monitor dark theme showing Gemini 4 Neon approaching auto-compact with early heads-up banner and learned chart guides" width="350" />
+      <br />
+      <sub><strong>Dark Theme · Early Auto-Compact Heads-Up</strong><br />Gemini 4 Neon (<code>512k</code>) with learned guides, image jump note &amp; Update pill</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshot-light.png" alt="Context Monitor light theme showing Gemini 4 Neon right after automatic compaction with chart drop and helper totals" width="350" />
+      <br />
+      <sub><strong>Light Theme · Auto-Compact Recovery &amp; Helpers</strong><br />Clean post-compaction chart drop, plain-English recap &amp; subagent totals</sub>
+    </td>
+  </tr>
+</table>
 
-### Option 1: Download the ZIP (no Git required)
+---
 
-1. Download `context-monitor.zip` from the [latest release](https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest).
-2. Unzip it into your global Antigravity plugins folder so that `plugin.json` is at `.../plugins/context-monitor/plugin.json`:
-   - **macOS / Linux:**
-     ```bash
-     mkdir -p ~/.gemini/config/plugins
-     unzip context-monitor.zip -d ~/.gemini/config/plugins/
-     ```
-   - **Windows (PowerShell):**
-     ```powershell
-     New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.gemini\config\plugins"
-     Expand-Archive -Path .\context-monitor.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins\"
-     ```
+## Why Context Monitor?
 
-### Option 2: Clone with Git
+Long agent sessions can fill up silently until an unexpected compaction or cold cache slows everything down. Context Monitor turns raw local transcripts into a quiet, plain-English dashboard that stays out of your way until you actually need it.
 
-- **macOS / Linux:**
-  ```bash
-  mkdir -p ~/.gemini/config/plugins
-  git clone https://github.com/RazvanBugoi/antigravity-context-monitor.git ~/.gemini/config/plugins/context-monitor
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.gemini\config\plugins"
-  git clone https://github.com/RazvanBugoi/antigravity-context-monitor.git "$env:USERPROFILE\.gemini\config\plugins\context-monitor"
-  ```
+<table>
+  <tr>
+    <td valign="top" width="50%">
+      <h3>📊 Calm Chat Space at a Glance</h3>
+      <p>Leads with plain-English fullness tiers (<code>Plenty of room</code> → <code>Past halfway</code> → <code>Getting close to compact</code> → <code>Nearly full</code>), remaining headroom, and estimated replies left — aligned with Antigravity's <code>512k</code> Gemini window and clean <code>&gt;100%</code> overshoot display when a single step vaults past the ceiling.</p>
+    </td>
+    <td valign="top" width="50%">
+      <h3>⚠️ Early Auto-Compact Heads-Up</h3>
+      <p>Learns each model's real auto-compaction mark from your local history (pooling effort variants like <code>high</code> / <code>medium</code> while ignoring manual <code>/compact</code> and browser checkpoints). Draws amber <strong>Getting heavy</strong> and coral <strong>Auto-compact (observed)</strong> chart guides, plus a calm <code>75%</code> heads-up with <code>/compact</code> vs. fresh-chat guidance.</p>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top" width="50%">
+      <h3>💡 Quiet "Why it changed" Notes</h3>
+      <p>Stays hidden on steady turns and surfaces a single clear note only when something notable happens — immediate post-checkpoint compaction confirmation, manual <code>/compact</code> vs. auto-compact, warm vs. cold model switches, fast-memory cooldown pauses, or large images, files, and parallel tool batches.</p>
+    </td>
+    <td valign="top" width="50%">
+      <h3>⚡ Model-Aware Fast Memory</h3>
+      <p>Shows prompt-cache reuse and cooldown timing tailored to each model family — <strong>Gemini</strong> (<code>5m</code> warm / <code>30m</code> cooling), <strong>Claude</strong> (live <code>5m</code> countdown), and <strong>OpenAI</strong> (<code>5m</code> warm / <code>10m</code> cooling) — alongside output, media, and nested subagent/swarm helper totals without double-counting.</p>
+    </td>
+  </tr>
+  <tr>
+    <td valign="top" width="50%">
+      <h3>📈 Growth Chart &amp; Recent Replies</h3>
+      <p>Stacked <strong>Reused</strong> vs. <strong>New</strong> token bars let you spot spikes immediately and click any bar to jump straight to that reply. Collapsible <strong>Recent replies</strong> list plain-English deltas, compaction and model-switch badges, tool chips, and hover/keyboard tooltips.</p>
+    </td>
+    <td valign="top" width="50%">
+      <h3>🎨 Native Feel, Zero Bloat</h3>
+      <p>Syncs automatically with Antigravity's light and dark themes, adapts cleanly to narrow sidebars, and respects <code>prefers-reduced-motion</code>. Pure Node.js ESM + vanilla HTML/CSS/JS with incremental byte-offset reads (<code>O(new bytes)</code>) and <strong>zero external dependencies</strong>.</p>
+    </td>
+  </tr>
+</table>
 
-### Option 3: Project-only install (workspace scoped)
+---
 
-If you only want Context Monitor active in a single repository, clone or unzip it into:
+## One-Click In-App Updates
 
-```text
-<your-repo>/.agents/plugins/context-monitor/
-```
+<p align="center">
+  <img src="assets/screenshot-updater.png" alt="Context Monitor in-app one-click update popover showing version upgrade and SHA-256 verification" width="380" />
+</p>
 
-## Updating
+Stay up to date without touching a terminal:
 
-### In-app one-click update (recommended)
+1. Context Monitor quietly checks GitHub Releases every 12 hours using conditional `ETag` requests (and fails silently when offline).
+2. When a newer stable release ships, a subtle **Update** pill appears beside **Live** — click it to preview the version bump and release notes.
+3. Click **Update to vX.Y.Z** to download the official `context-monitor.zip`, verify its `SHA-256` checksum and archive safety in pure Node.js, apply the update atomically with rollback protection, and restart automatically.
+4. On a clean `main` Git checkout, it runs `git pull --ff-only`; on dirty branches or read-only folders, it never writes files and gives you a copyable OS-tailored command instead.
 
-When a newer stable GitHub Release is available, a compact **Update** pill appears next to **Live** in the top bar:
+---
 
-1. Click **Update** to inspect the version change (`vX.Y.Z → vA.B.C`) and release summary.
-2. Click **Update to vA.B.C** to download the official `context-monitor.zip`, verify its SHA-256 checksum (`context-monitor.zip.sha256`), apply the files safely in place (or run `git pull --ff-only` on a clean `main` Git checkout), and automatically reload the pane.
-3. Click **Not now** to hide the pill until a higher release ships. If your folder is a dirty/non-`main` Git checkout or read-only, the popover never writes files and gives you a copyable command for your OS instead.
+## Quick Install
 
-> **Privacy & opt-out:** Conversation transcripts stay 100% local and are never sent over the network. The background checker only contacts GitHub Releases for `RazvanBugoi/antigravity-context-monitor` every 12 hours and fails silently when offline. To disable release checks entirely, set `CONTEXT_MONITOR_DISABLE_UPDATE_CHECK=1` in your environment.
+**Requirements:** Google Antigravity (sidecar plugin support) and **Node.js 18+** on `PATH` — no `npm install` needed.
 
-### Option 1: One-line install / update (no Git required)
+### Fast one-line install or update (no Git required)
 
-Downloads the latest `context-monitor.zip` release and extracts it into `~/.gemini/config/plugins/` (also works for a fresh install):
+Downloads the latest `context-monitor.zip` release and extracts it straight into your global Antigravity plugins folder:
 
 - **macOS / Linux:**
   ```bash
@@ -88,54 +118,88 @@ Downloads the latest `context-monitor.zip` release and extracts it into `~/.gemi
   $p = "$env:USERPROFILE\.gemini\config\plugins"; New-Item -ItemType Directory -Force -Path $p | Out-Null; $z = "$env:TEMP\cm.zip"; Invoke-WebRequest -Uri "https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest/download/context-monitor.zip" -OutFile $z; Expand-Archive -Force -Path $z -DestinationPath $p; Remove-Item $z
   ```
 
-### Option 2: If you installed with Git
+<details>
+<summary><strong>More install &amp; manual update options</strong> (ZIP download, Git clone, or project-only install)</summary>
 
-Pull the latest changes directly inside the plugin folder:
-
-- **macOS / Linux:**
-  ```bash
-  git -C ~/.gemini/config/plugins/context-monitor pull
-  ```
-- **Windows (PowerShell):**
-  ```powershell
-  git -C "$env:USERPROFILE\.gemini\config\plugins\context-monitor" pull
-  ```
-
-*(For a project-only install, run `git -C <your-repo>/.agents/plugins/context-monitor pull` instead.)*
-
-### Option 3: If you installed from the ZIP
-
-1. Download the latest `context-monitor.zip` from the [latest release](https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest).
-2. Unzip it into your plugins folder, overwriting the existing `context-monitor` directory:
+#### Option A: Download the ZIP manually
+1. Download `context-monitor.zip` from the [latest release](https://github.com/RazvanBugoi/antigravity-context-monitor/releases/latest).
+2. Extract it so `plugin.json` lives at `.../plugins/context-monitor/plugin.json`:
    - **macOS / Linux:**
      ```bash
+     mkdir -p ~/.gemini/config/plugins
      unzip -o context-monitor.zip -d ~/.gemini/config/plugins/
      ```
    - **Windows (PowerShell):**
      ```powershell
+     New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.gemini\config\plugins"
      Expand-Archive -Force -Path .\context-monitor.zip -DestinationPath "$env:USERPROFILE\.gemini\config\plugins\"
      ```
 
-*(For a project-only install, extract to `<your-repo>/.agents/plugins/` instead.)*
+#### Option B: Clone &amp; update with Git
+- **Install (macOS / Linux):**
+  ```bash
+  mkdir -p ~/.gemini/config/plugins
+  git clone https://github.com/RazvanBugoi/antigravity-context-monitor.git ~/.gemini/config/plugins/context-monitor
+  ```
+- **Install (Windows PowerShell):**
+  ```powershell
+  New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\.gemini\config\plugins"
+  git clone https://github.com/RazvanBugoi/antigravity-context-monitor.git "$env:USERPROFILE\.gemini\config\plugins\context-monitor"
+  ```
+- **Update later:**
+  ```bash
+  git -C ~/.gemini/config/plugins/context-monitor pull
+  ```
 
-### Applying the update
+#### Option C: Project-only install (single workspace)
+To enable Context Monitor for one repository only, clone or extract it into:
+```text
+<your-repo>/.agents/plugins/context-monitor/
+```
 
-- If Antigravity is already open, **reload or restart Antigravity** (or toggle **Context Monitor** off and back on in **Customizations / Plugins**) so the sidecar restarts with the updated files.
-- Your enabled/disabled preference is stored in `~/.gemini/config/config.json`, so updating preserves your setting.
-- Confirm the installed version at any time with `agy plugin list`.
+</details>
 
-## Activation & Verification
+### Activate &amp; Verify
 
-1. Antigravity discovers plugins in `~/.gemini/config/plugins/` automatically. If Antigravity is already open, reload or restart it if the **Context** tab doesn't appear in the side pane right away.
-2. You can verify the install at any time with the Antigravity CLI:
+1. **Reload or restart Antigravity** (or toggle **Context Monitor** in **Customizations / Plugins**) if the **Context** tab doesn't appear in the side pane right away.
+2. Confirm everything is healthy at any time with the Antigravity CLI:
    ```bash
    agy plugin validate --strict ~/.gemini/config/plugins/context-monitor
+   agy plugin list
    ```
-3. You can enable or disable **Context Monitor** from Antigravity's **Customizations / Plugins** page without deleting the folder.
+   *(Your enabled/disabled setting is saved in `~/.gemini/config/config.json` and preserved across updates.)*
+
+---
+
+## Privacy &amp; Opt-Out
+
+> **Your conversation transcripts never leave your machine.**
+>
+> Context Monitor is strictly read-only against local `transcript.jsonl` files under `~/.gemini/*/brain/` and queries conversation titles locally via `agentapi`. The only network traffic is checking public GitHub Releases for `RazvanBugoi/antigravity-context-monitor` every 12 hours (plus downloading verified release assets when you explicitly click **Update**).
+>
+> To disable release checks completely, set:
+> ```bash
+> CONTEXT_MONITOR_DISABLE_UPDATE_CHECK=1
+> ```
+
+---
 
 ## How It Works
 
-The plugin registers a single sidecar ([`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs), [`sidecars/monitor/service.mjs`](sidecars/monitor/service.mjs), [`sidecars/monitor/parser.mjs`](sidecars/monitor/parser.mjs), [`sidecars/monitor/compaction-learner.mjs`](sidecars/monitor/compaction-learner.mjs), [`sidecars/monitor/updater.mjs`](sidecars/monitor/updater.mjs), and [`sidecars/monitor/updater-ui.js`](sidecars/monitor/updater-ui.js)) exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`). Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript file's `mtime`, size, inode, helper transcripts, learned compaction-guide state, and release-updater state, using incremental byte-offset reads so idle polling is near-zero overhead.
+<details>
+<summary><strong>Architecture &amp; module overview</strong></summary>
+
+The plugin registers a single sidecar exposed in Antigravity's auxiliary side pane (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`):
+
+- [`sidecars/monitor/main.mjs`](sidecars/monitor/main.mjs) — Sidecar entrypoint and HTTP server bootstrap
+- [`sidecars/monitor/service.mjs`](sidecars/monitor/service.mjs) — Route handlers, transcript discovery, ETag caching, unreadable-log handling, and helper aggregation
+- [`sidecars/monitor/parser.mjs`](sidecars/monitor/parser.mjs) — Incremental byte-offset transcript parser, model metadata inference, and subagent/swarm rollup
+- [`sidecars/monitor/compaction-learner.mjs`](sidecars/monitor/compaction-learner.mjs) — Capped, read-only startup scan and live median auto-compaction threshold learner
+- [`sidecars/monitor/updater.mjs`](sidecars/monitor/updater.mjs) &amp; [`sidecars/monitor/updater-ui.js`](sidecars/monitor/updater-ui.js) — ETag release checker, pure-Node SHA-256 &amp; ZIP verifier, atomic updater, and popover UI
+
+Whenever you switch conversations, the UI polls `/api/context` with an ETag keyed on the transcript's `mtime`, size, inode, helper transcripts, learned compaction-guide state, and release-updater state — keeping idle polling near-zero overhead while keeping focus and hover tooltips steady in place.
+
+</details>
 
 ## License
 
